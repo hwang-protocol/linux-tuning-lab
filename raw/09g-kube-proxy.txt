@@ -1,0 +1,50 @@
+
+### 1. 当前模式和规则数（只有 web 等少数 Service）
+
+$ kubectl -n kube-system get cm kube-proxy -o jsonpath='{.data.config\.conf}' | grep -E '^mode'
+mode: ""
+
+$ curl -s localhost:10249/proxyMode; echo
+iptables
+
+$ echo "iptables 规则行数=$(sudo iptables-save 2>/dev/null | wc -l)  nft 规则行数=$(sudo nft list ruleset 2>/dev/null | wc -l)"; kubectl get svc -A --no-headers | wc -l
+iptables 规则行数=123  nft 规则行数=290
+3
+
+### 2. mode=iptables
+
+$ curl -s localhost:10249/proxyMode; echo; echo "iptables 规则行数=$(sudo iptables-save 2>/dev/null | wc -l)  nft 规则行数=$(sudo nft list ruleset 2>/dev/null | wc -l)"
+iptables
+iptables 规则行数=123  nft 规则行数=290
+
+# 只有几个 Service 时，启动后的全量同步：同步 1 次，平均每次 47.0 ms
+
+$ echo "iptables 规则行数=$(sudo iptables-save 2>/dev/null | wc -l)  nft 规则行数=$(sudo nft list ruleset 2>/dev/null | wc -l)"; kubectl get svc --no-headers | wc -l
+iptables 规则行数=7123  nft 规则行数=11290
+1002
+
+# 加 1000 个 Service 的 60 秒里：同步 47 次，平均每次 59.2 ms
+# 之后 web 扩到 2 个副本（1001 个 Service 的 Endpoints 都变了）的 30 秒里：同步 28 次，平均每次 52.8 ms
+# 有 1000 个 Service 时，重启 kube-proxy 后的全量同步：同步 1 次，平均每次 288.7 ms
+
+### 2. mode=nftables
+
+$ curl -s localhost:10249/proxyMode; echo; echo "iptables 规则行数=$(sudo iptables-save 2>/dev/null | wc -l)  nft 规则行数=$(sudo nft list ruleset 2>/dev/null | wc -l)"
+nftables
+iptables 规则行数=44  nft 规则行数=369
+
+# 只有几个 Service 时，启动后的全量同步：同步 1 次，平均每次 28.2 ms
+
+$ echo "iptables 规则行数=$(sudo iptables-save 2>/dev/null | wc -l)  nft 规则行数=$(sudo nft list ruleset 2>/dev/null | wc -l)"; kubectl get svc --no-headers | wc -l
+iptables 规则行数=44  nft 规则行数=5869
+1002
+
+# 加 1000 个 Service 的 60 秒里：同步 49 次，平均每次 18.3 ms
+# 之后 web 扩到 2 个副本（1001 个 Service 的 Endpoints 都变了）的 30 秒里：同步 29 次，平均每次 22.8 ms
+# 有 1000 个 Service 时，重启 kube-proxy 后的全量同步：同步 1 次，平均每次 99.8 ms
+
+### 3. 恢复 iptables 模式
+
+$ curl -s localhost:10249/proxyMode; echo; echo "iptables 规则行数=$(sudo iptables-save 2>/dev/null | wc -l)  nft 规则行数=$(sudo nft list ruleset 2>/dev/null | wc -l)"
+iptables
+iptables 规则行数=123  nft 规则行数=290

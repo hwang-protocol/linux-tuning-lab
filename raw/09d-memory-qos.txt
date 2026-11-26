@@ -1,0 +1,91 @@
+
+### 1. 三种 QoS 等级：OOM 分数和 cgroup 位置
+
+$ kubectl get pod gu -o jsonpath='{.metadata.name}: qos={.status.qosClass}'; echo -n '  oom_score_adj='; kubectl exec gu -- cat /proc/1/oom_score_adj
+gu: qos=Guaranteed  oom_score_adj=-997
+
+$ kubectl get pod bu -o jsonpath='{.metadata.name}: qos={.status.qosClass}'; echo -n '  oom_score_adj='; kubectl exec bu -- cat /proc/1/oom_score_adj
+bu: qos=Burstable  oom_score_adj=869
+
+$ kubectl get pod be -o jsonpath='{.metadata.name}: qos={.status.qosClass}'; echo -n '  oom_score_adj='; kubectl exec be -- cat /proc/1/oom_score_adj
+be: qos=BestEffort  oom_score_adj=1000
+
+$ systemctl list-units --type=slice --no-legend | awk '{print $1}' | grep -E '^kubepods' | sed -E 's/pod[0-9a-f_]{36}/pod<uid>/' | sort -u
+kubepods-besteffort-pod<uid>.slice
+kubepods-besteffort.slice
+kubepods-burstable-pod1239243547061461d840b036a15ae87c.slice
+kubepods-burstable-pod4717e30214989250a9fbb2d7ba5edee5.slice
+kubepods-burstable-pod65139a69af8277ab76e8eb86128a4adb.slice
+kubepods-burstable-pod9f3514c90efd4eda3ebc50af1096165c.slice
+kubepods-burstable-pod<uid>.slice
+kubepods-burstable.slice
+kubepods-pod<uid>.slice
+kubepods.slice
+
+### 2. 超过内存 limit：OOMKilled
+
+$ kubectl get pod oom -o jsonpath='phase={.status.phase} reason={.status.containerStatuses[0].state.terminated.reason} exitCode={.status.containerStatuses[0].state.terminated.exitCode}{"\n"}'; kubectl logs oom
+phase=Failed reason=OOMKilled exitCode=137
+allocated 100 MB
+allocated 200 MB
+
+$ sudo dmesg | grep -E 'oom-kill:|Killed process' | tail -n 2 | sed -E 's/(oom_memcg=)[^,]*/\1.../; s/(task_memcg=)[^,]*/\1.../'
+[  797.889502] Memory cgroup out of memory: Killed process 13768 (hog) total-vm:263252kB, anon-rss:261120kB, file-rss:640kB, shmem-rss:0kB, UID:0 pgtables:552kB oom_score_adj:968
+[  797.891666] Memory cgroup out of memory: Killed process 13768 (hog) total-vm:263252kB, anon-rss:261120kB, file-rss:640kB, shmem-rss:0kB, UID:0 pgtables:552kB oom_score_adj:968
+
+### 3. 节点资源预留：Capacity 和 Allocatable
+
+$ kubectl describe node $(hostname) | sed -n '/^Capacity:/,/^System Info:/p' | grep -E 'Capacity|Allocatable|cpu:|memory:'
+Capacity:
+  cpu:                4
+  memory:             7966760Ki
+Allocatable:
+  cpu:                4
+  memory:             7864360Ki
+
+$ cat /sys/fs/cgroup/kubepods.slice/memory.max /sys/fs/cgroup/kubepods.slice/cpu.weight
+8157962240
+157
+
+# kubelet 配置已改为：{"systemReserved": {"cpu": "200m", "memory": "500Mi"}, "kubeReserved": {"cpu": "300m", "memory": "500Mi"}, "evictionHard": {"memory.available": "500Mi", "nodefs.available": "10%", "imagefs.available": "15%"}}
+
+$ kubectl describe node $(hostname) | sed -n '/^Capacity:/,/^System Info:/p' | grep -E 'Capacity|Allocatable|cpu:|memory:'
+Capacity:
+  cpu:                4
+  memory:             7966760Ki
+Allocatable:
+  cpu:                3500m
+  memory:             6430760Ki
+
+$ cat /sys/fs/cgroup/kubepods.slice/memory.max /sys/fs/cgroup/kubepods.slice/cpu.weight
+7109386240
+137
+
+### 4. 节点内存不足时先驱逐谁（驱逐阈值临时设成 memory.available<3Gi，方便触发）
+
+# kubelet 配置已改为：{"evictionHard": {"memory.available": "3Gi", "nodefs.available": "10%", "imagefs.available": "15%"}, "evictionPressureTransitionPeriod": "10s"}
+
+$ free -m | head -n 2
+               total        used        free      shared  buff/cache   available
+Mem:            7780         729        4684           4        2365        6760
+
+$ free -m | head -n 2
+               total        used        free      shared  buff/cache   available
+Mem:            7780        3382        2029           4        2367        4107
+
+$ kubectl get pods gu bu be -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass,PHASE:.status.phase,REASON:.status.reason
+NAME   QOS          PHASE     REASON
+gu     Guaranteed   Running   <none>
+bu     Burstable    Running   <none>
+be     BestEffort   Failed    Evicted
+
+$ kubectl get pod be -o jsonpath='{.status.message}{"\n"}' 2>/dev/null
+The node was low on resource: memory. Threshold quantity: 3Gi, available: 2883812Ki. Container app was using 1545272Ki, request is 0, has larger consumption of memory. 
+
+$ kubectl get events --field-selector reason=Evicted -o custom-columns=OBJ:.involvedObject.name,MSG:.message --no-headers | cut -c1-200
+be    The node was low on resource: memory. Threshold quantity: 3Gi, available: 2883812Ki. Container app was using 1545272Ki, request is 0, has larger consumption of memory. 
+
+$ kubectl describe node $(hostname) | grep -E 'MemoryPressure'
+  MemoryPressure       False   Thu, 26 Nov 2026 15:21:44 +0000   Thu, 26 Nov 2026 15:21:44 +0000   KubeletHasSufficientMemory   kubelet has sufficient memory available
+
+# kubelet 配置已改为：{"systemReserved": {"cpu": "200m", "memory": "500Mi"}, "kubeReserved": {"cpu": "300m", "memory": "500Mi"}, "evictionHard": {"memory.available": "500Mi", "nodefs.available": "10%", "imagefs.available": "15%"}}

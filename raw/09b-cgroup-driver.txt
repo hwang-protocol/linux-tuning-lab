@@ -1,0 +1,85 @@
+
+### 1. 现状：kubelet 配置写的是 systemd，实际用的是什么
+
+$ sudo grep cgroupDriver /var/lib/kubelet/config.yaml
+cgroupDriver: systemd
+
+$ grep -n 'SystemdCgroup' /etc/containerd/config.toml
+109:            SystemdCgroup = false
+
+$ sudo journalctl -u kubelet --no-pager | grep -m1 'cgroup driver setting received from the CRI'
+Nov 26 15:09:40 ip-172-31-12-156 kubelet[2092]: I1126 15:09:40.108863    2092 server.go:1502] "Using cgroup driver setting received from the CRI runtime" cgroupDriver="cgroupfs"
+
+$ ls -d /sys/fs/cgroup/kubepods* ; systemctl list-units --type=slice --no-legend | grep -c kubepods
+/sys/fs/cgroup/kubepods
+0
+[exit 1]
+
+### 2. 修正：containerd 改用 systemd cgroup 驱动，重建集群
+
+$ sudo kubeadm reset -f >/dev/null 2>&1; sudo rm -rf /etc/cni/net.d ~/.kube; sudo ip link del cni0 2>/dev/null; sudo ip link del flannel.1 2>/dev/null; echo reset done
+reset done
+
+$ sudo sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml; grep -n 'SystemdCgroup' /etc/containerd/config.toml; sudo systemctl restart containerd
+109:            SystemdCgroup = true
+
+$ sudo kubeadm init --config /tmp/kubeadm.yaml 2>&1 | grep -E 'Your Kubernetes control-plane|error|ERROR'
+Your Kubernetes control-plane has initialized successfully!
+
+$ mkdir -p ~/.kube; sudo cp /etc/kubernetes/admin.conf ~/.kube/config; sudo chown $(id -u):$(id -g) ~/.kube/config; kubectl taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null
+
+$ kubectl apply -f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml >/dev/null; kubectl wait --for=condition=Ready node --all --timeout=180s; sleep 10; kubectl -n kube-system wait --for=condition=Ready pod --all --timeout=180s >/dev/null; echo ready
+node/ip-172-31-12-156 condition met
+ready
+
+$ sudo journalctl -u kubelet --since '-3min' --no-pager | grep -m1 'cgroup driver setting received from the CRI'
+Nov 26 15:09:40 ip-172-31-12-156 kubelet[2092]: I1126 15:09:40.108863    2092 server.go:1502] "Using cgroup driver setting received from the CRI runtime" cgroupDriver="cgroupfs"
+
+$ ls -d /sys/fs/cgroup/kubepods* ; systemctl list-units --type=slice --no-legend | grep kubepods | head -n 4
+/sys/fs/cgroup/kubepods
+/sys/fs/cgroup/kubepods.slice
+  kubepods-besteffort-pod7ee02faf_0201_4bee_a029_5831e377cbf8.slice loaded active active libcontainer container kubepods-besteffort-pod7ee02faf_0201_4bee_a029_5831e377cbf8.slice
+  kubepods-besteffort.slice                                         loaded active active libcontainer container kubepods-besteffort.slice
+  kubepods-burstable-pod1239243547061461d840b036a15ae87c.slice      loaded active active libcontainer container kubepods-burstable-pod1239243547061461d840b036a15ae87c.slice
+  kubepods-burstable-pod4717e30214989250a9fbb2d7ba5edee5.slice      loaded active active libcontainer container kubepods-burstable-pod4717e30214989250a9fbb2d7ba5edee5.slice
+
+### 3. kubelet 默认配置（基线）
+
+$ kubectl get --raw /api/v1/nodes/$(hostname)/proxy/configz | python3 -c 'import json,sys; c=json.load(sys.stdin)["kubeletconfig"]; [print(k, "=", c.get(k)) for k in ["cgroupDriver","cpuManagerPolicy","memoryManagerPolicy","topologyManagerPolicy","kubeReserved","systemReserved","reservedSystemCPUs","evictionHard","evictionSoft","podPidsLimit","maxPods","cpuCFSQuota","cpuCFSQuotaPeriod","allowedUnsafeSysctls","failSwapOn"]]'
+cgroupDriver = systemd
+cpuManagerPolicy = none
+memoryManagerPolicy = None
+topologyManagerPolicy = none
+kubeReserved = None
+systemReserved = None
+reservedSystemCPUs = None
+evictionHard = {'imagefs.available': '15%', 'imagefs.inodesFree': '5%', 'memory.available': '100Mi', 'nodefs.available': '10%', 'nodefs.inodesFree': '5%'}
+evictionSoft = None
+podPidsLimit = -1
+maxPods = 110
+cpuCFSQuota = True
+cpuCFSQuotaPeriod = 100ms
+allowedUnsafeSysctls = None
+failSwapOn = True
+
+$ kubectl describe node $(hostname) | sed -n '/^Capacity:/,/^System Info:/p' | grep -E 'Capacity|Allocatable|cpu:|memory:|pods:'
+Capacity:
+  cpu:                4
+  memory:             7966760Ki
+  pods:               110
+Allocatable:
+  cpu:                4
+  memory:             7864360Ki
+  pods:               110
+
+### 补充验证（单独执行）：上面 --since 过滤没生效，抓到的是第一次启动的旧日志。这里看全部记录的最后两行
+
+$ date; sudo journalctl -u kubelet --no-pager | grep "cgroup driver setting received" | tail -n 2
+Thu Nov 26 15:11:24 UTC 2026
+Nov 26 15:10:52 ip-172-31-12-156 kubelet[4365]: I1126 15:10:52.098373    4365 server.go:1502] "Using cgroup driver setting received from the CRI runtime" cgroupDriver="systemd"
+Nov 26 15:10:56 ip-172-31-12-156 kubelet[4746]: I1126 15:10:56.151290    4746 server.go:1502] "Using cgroup driver setting received from the CRI runtime" cgroupDriver="systemd"
+
+$ find /sys/fs/cgroup/kubepods -name cgroup.procs -exec cat {} + | wc -l     # 第一次留下的 cgroup 目录里已经没有进程
+0
+$ sudo find /sys/fs/cgroup/kubepods -depth -type d -exec rmdir {} +; ls -d /sys/fs/cgroup/kubepods*
+/sys/fs/cgroup/kubepods.slice

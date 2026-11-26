@@ -1,0 +1,117 @@
+
+### 3a. 默认上限，8 个并发 × 400 个短连接
+
+$ sysctl net.netfilter.nf_conntrack_max net.netfilter.nf_conntrack_count
+net.netfilter.nf_conntrack_max = 131072
+net.netfilter.nf_conntrack_count = 380
+
+$ S=$(date +%s%N); kubectl exec client -- sh -c 'for p in 1 2 3 4 5 6 7 8; do (for i in $(seq 1 400); do wget -q -T 2 -O /dev/null http://web/ && echo ok || echo FAIL; done) & done; wait' | sort | uniq -c; echo "耗时 $(( ($(date +%s%N) - S) / 1000000 )) ms"; sysctl net.netfilter.nf_conntrack_count
+   3200 ok
+耗时 1896 ms
+net.netfilter.nf_conntrack_count = 6603
+
+### 3b. 上限调到 2000（先等 TIME_WAIT 的记录过期）
+
+$ sysctl net.netfilter.nf_conntrack_count; sudo sysctl -w net.netfilter.nf_conntrack_max=2000; sudo dmesg -C; sudo conntrack -S 2>/dev/null | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="drop")D+=a[2]; if(a[1]=="early_drop")E+=a[2]}} END{print "conntrack 累计 drop=" D, "early_drop=" E}'
+net.netfilter.nf_conntrack_count = 3745
+net.netfilter.nf_conntrack_max = 2000
+sudo: unable to resolve host ip-172-31-12-156: Temporary failure in name resolution
+conntrack 累计 drop=58 early_drop=0
+
+$ S=$(date +%s%N); kubectl exec client -- sh -c 'for p in 1 2 3 4 5 6 7 8; do (for i in $(seq 1 400); do wget -q -T 2 -O /dev/null http://web/ && echo ok || echo FAIL; done) & done; wait' | sort | uniq -c; echo "耗时 $(( ($(date +%s%N) - S) / 1000000 )) ms"; sysctl net.netfilter.nf_conntrack_count
+wget: download timed out
+wget: download timed out
+wget: download timed out
+wget: download timed out
+wget: bad address 'web'
+wget: download timed out
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: download timed out
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: download timed out
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: download timed out
+wget: download timed out
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: download timed out
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+wget: download timed out
+wget: bad address 'web'
+wget: bad address 'web'
+wget: bad address 'web'
+     79 FAIL
+   3121 ok
+耗时 209284 ms
+net.netfilter.nf_conntrack_count = 1782
+
+$ sudo dmesg | grep -c 'table full'; sudo dmesg | grep -m2 conntrack
+326
+[11354.071712] nf_conntrack: nf_conntrack: table full, dropping packet
+[11354.071719] nf_conntrack: nf_conntrack: table full, dropping packet
+
+$ sudo conntrack -S 2>/dev/null | awk '{for(i=1;i<=NF;i++){split($i,a,"="); if(a[1]=="drop")D+=a[2]; if(a[1]=="early_drop")E+=a[2]}} END{print "conntrack 累计 drop=" D, "early_drop=" E}'
+conntrack 累计 drop=1552 early_drop=14
+
+### 3c. 恢复
+
+$ sudo sysctl -w net.netfilter.nf_conntrack_max=131072
+net.netfilter.nf_conntrack_max = 131072

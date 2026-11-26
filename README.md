@@ -21,6 +21,7 @@
 | [06 资源限制与追踪](06-limits-systemd-tracing.md) | ulimit / fd 上限、systemd 服务调优、strace vs perf trace、ftrace、off-CPU 分析 | strace 让程序慢 89 倍；limits.conf 对 systemd 服务无效 |
 | [07 内核启动参数](07-kernel-boot.md) | isolcpus / nohz_full / rcu_nocbs / irqaffinity、mitigations=off | 满载下隔离核最大延迟 4952µs → 63µs；nohz_full 让时钟中断从 1000 次/秒降到 0 |
 | [08 tuned](08-tuned.md) | tuned 预设到底改了什么、network-latency 实测 | 一条命令让 p99 从 313µs 降到 21µs；但很多预设参数在新内核上静默失效 |
+| [09 Kubernetes](09-kubernetes.md) | cgroup 驱动、requests/limits 到 cgroup 的映射、CPU 限流、QoS 与 OOM、Allocatable、驱逐、CPU Manager、Pod sysctl、DNS ndots、conntrack、kube-proxy 模式 | CPU limit 让 p99 从 6.8ms 涨到 18.2ms；独占核让邻居干扰下的 p99 从 20.0ms 回到 10.6ms；一次外部域名解析变成 5 次查询 |
 | **[总结](SUMMARY.md)** | **所有调优项一张表、调优流程、按场景的配置方案** | |
 
 建议按顺序读：01 的工具在后面每一章都会用到。只想要结论的话，直接看 [SUMMARY.md](SUMMARY.md)。
@@ -71,11 +72,13 @@ ssh <主机别名> 'bash ~/lt/01-observe.sh > ~/lt/out/01.txt 2>&1'
 
 每个脚本里 `run "命令"` 会先打印 `$ 命令`，再打印输出，所以原始记录可以直接对照阅读。第 5、8 章需要两台机器配合，脚本在本地运行、分别 ssh 到两台机器，输出里用 `[tr2]$` / `[ex1]$` 标明命令在哪台机器上执行。
 
+第 9 章先用 `09a-k8s-install.sh` 在主实验机上装一个单节点 K8s（kubeadm），后面的脚本都在这台机器上用 kubectl 跑，`09lib.sh` 是这一章共用的函数。用到的三个小程序（`reqsim.c`、`hog.c`、`spin.c`）要先在实验机上编译好放到 `/opt/lt-bin`，Pod 通过 hostPath 挂载使用，编译命令写在每个 .c 文件开头。
+
 **注意**：脚本会修改内核参数、往磁盘写几 GB 测试文件、第 7 章会改启动参数并重启。只在实验机上运行，不要在生产机器上跑。
 
 ## 费用
 
-两台机器开了约 2 小时，主实验机临时从 c7i.large 升到 c7i.xlarge。按东京区按需价格，合计不到 1 美元。做完记得停机：
+第 1~8 章两台机器开了约 2 小时，第 9 章只用主实验机，又开了约 3 小时。主实验机临时从 c7i.large 升到 c7i.xlarge。按东京区按需价格，合计约 2 美元。做完记得停机：
 
 ```bash
 aws ec2 stop-instances --instance-ids <id1> <id2>
@@ -87,9 +90,12 @@ aws ec2 stop-instances --instance-ids <id1> <id2>
 .
 ├── README.md                  本文件
 ├── SUMMARY.md                 总结：全部调优项、流程、场景方案
-├── 01-observability.md … 08-tuned.md
-├── scripts/                   实验脚本（lib.sh 是记录工具）
+├── 01-observability.md … 09-kubernetes.md
+├── scripts/                   实验脚本（lib.sh 是记录工具，09lib.sh 是第 9 章的 Pod 工具函数）
 │   ├── tlb.c                  测 TLB/大页的小程序
-│   └── overcommit.c           测 overcommit 的小程序
+│   ├── overcommit.c           测 overcommit 的小程序
+│   ├── reqsim.c               第 9 章：模拟请求到达、统计延迟分位数和 CPU 限流
+│   ├── hog.c                  第 9 章：按指定大小吃内存
+│   └── spin.c                 第 9 章：单线程浮点计算，测 CPU 速度
 └── raw/                       每个实验的原始输出
 ```

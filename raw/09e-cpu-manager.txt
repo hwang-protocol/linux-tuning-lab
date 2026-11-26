@@ -1,0 +1,107 @@
+
+# kubelet 配置已改为：{"systemReserved": {"cpu": "200m", "memory": "500Mi"}, "kubeReserved": {"cpu": "300m", "memory": "500Mi"}, "evictionHard": {"memory.available": "500Mi", "nodefs.available": "10%", "imagefs.available": "15%"}}
+
+### 0. 拓扑：哪些逻辑 CPU 是同一个物理核
+
+$ for c in 0 1 2 3; do echo cpu$c siblings=$(cat /sys/devices/system/cpu/cpu$c/topology/thread_siblings_list); done
+cpu0 siblings=0,2
+cpu1 siblings=1,3
+cpu2 siblings=0,2
+cpu3 siblings=1,3
+
+### 1. 默认 cpuManagerPolicy=none：Guaranteed 的 Pod 也能跑在所有 CPU 上
+
+$ kubectl exec g2 -- sh -c 'echo cpuset=$(cat /sys/fs/cgroup/cpuset.cpus.effective) nproc=$(nproc)'
+cpuset=0-3 nproc=4
+
+### 2. 坑：reservedSystemCPUs=0,2 会把可分配 CPU 直接扣掉 2 个
+
+# kubelet 配置已改为：{"systemReserved": {"cpu": "200m", "memory": "500Mi"}, "kubeReserved": {"cpu": "300m", "memory": "500Mi"}, "evictionHard": {"memory.available": "500Mi", "nodefs.available": "10%", "imagefs.available": "15%"}, "cpuManagerPolicy": "static", "reservedSystemCPUs": "0,2"}
+
+$ kubectl get node $(hostname) -o jsonpath='capacity.cpu={.status.capacity.cpu} allocatable.cpu={.status.allocatable.cpu}{"\n"}'
+capacity.cpu=4 allocatable.cpu=2
+
+$ kubectl describe node $(hostname) | grep -A2 'Resource  *Requests' | tail -n 1
+  cpu                950m (47%)  0 (0%)
+
+$ kubectl get pod g2 -o custom-columns=NAME:.metadata.name,PHASE:.status.phase; kubectl get events --field-selector involvedObject.name=g2,reason=FailedScheduling -o jsonpath='{.items[-1:].message}{"\n"}'
+NAME   PHASE
+g2     Pending
+0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.
+
+### 3. cpuManagerPolicy=static，reservedSystemCPUs=0
+
+# kubelet 配置已改为：{"systemReserved": {"cpu": "200m", "memory": "500Mi"}, "kubeReserved": {"cpu": "300m", "memory": "500Mi"}, "evictionHard": {"memory.available": "500Mi", "nodefs.available": "10%", "imagefs.available": "15%"}, "cpuManagerPolicy": "static", "reservedSystemCPUs": "0"}
+
+$ kubectl get node $(hostname) -o jsonpath='capacity.cpu={.status.capacity.cpu} allocatable.cpu={.status.allocatable.cpu}{"\n"}'
+capacity.cpu=4 allocatable.cpu=3
+
+$ echo -n 'g2: '; kubectl exec g2 -- sh -c 'echo cpuset=$(cat /sys/fs/cgroup/cpuset.cpus.effective) nproc=$(nproc)'
+g2: cpuset=1,3 nproc=2
+
+$ echo -n 'b1: '; kubectl exec b1 -- sh -c 'echo cpuset=$(cat /sys/fs/cgroup/cpuset.cpus.effective) nproc=$(nproc)'
+b1: cpuset=0,2 nproc=2
+
+$ sudo cat /var/lib/kubelet/cpu_manager_state; echo
+{"policyName":"static","defaultCpuSet":"0,2","entries":{"1278219d-894a-42aa-8340-f6adde3c02a2":{"app":"1,3"}},"checksum":496038743,"data":"{\"policyName\":\"static\",\"defaultCpuSet\":\"0,2\",\"entries\":{\"1278219d-894a-42aa-8340-f6adde3c02a2\":{\"app\":\"1,3\"}}}","dataChecksum":1807623642}
+
+$ echo -n 'gfrac (Guaranteed，但 CPU 不是整数): '; kubectl exec gfrac -- sh -c 'echo cpuset=$(cat /sys/fs/cgroup/cpuset.cpus.effective) nproc=$(nproc)'
+gfrac (Guaranteed，但 CPU 不是整数): cpuset=0-3 nproc=4
+
+### 4. 独占 1 个 CPU 的 Guaranteed Pod：它的超线程兄弟还在共享池里
+
+$ echo -n 's1: '; kubectl exec s1 -- sh -c 'echo cpuset=$(cat /sys/fs/cgroup/cpuset.cpus.effective) nproc=$(nproc)'
+s1: cpuset=2 nproc=1
+
+$ sudo python3 -c 'import json; s=json.load(open("/var/lib/kubelet/cpu_manager_state")); print("共享池 defaultCpuSet =", s["defaultCpuSet"], " 独占:", [v for v in s.get("entries",{}).values()])'
+共享池 defaultCpuSet = 0-1,3  独占: [{'app': '2'}]
+
+$ kubectl exec s1 -- /lt/spin 10
+cpu=2  1799 Mops/s
+
+$ echo '共享池里跑着 3 个死循环：'; kubectl exec s1 -- /lt/spin 10
+共享池里跑着 3 个死循环：
+cpu=2  1580 Mops/s
+
+### 5. 加上 full-pcpus-only：只按整个物理核分配
+
+# kubelet 配置已改为：{"systemReserved": {"cpu": "200m", "memory": "500Mi"}, "kubeReserved": {"cpu": "300m", "memory": "500Mi"}, "evictionHard": {"memory.available": "500Mi", "nodefs.available": "10%", "imagefs.available": "15%"}, "cpuManagerPolicy": "static", "reservedSystemCPUs": "0", "cpuManagerPolicyOptions": {"full-pcpus-only": "true"}}
+
+$ kubectl get pod s1 -o custom-columns=NAME:.metadata.name,PHASE:.status.phase,REASON:.status.reason; kubectl get pod s1 -o jsonpath='{.status.message}{"\n"}'
+NAME   PHASE    REASON
+s1     Failed   SMTAlignmentError
+Pod was rejected: SMT Alignment Error: requested 1 cpus not multiple cpus per core = 2
+
+$ echo -n 'g2: '; kubectl exec g2 -- sh -c 'echo cpuset=$(cat /sys/fs/cgroup/cpuset.cpus.effective) nproc=$(nproc)'
+g2: cpuset=1,3 nproc=2
+
+### 6. 独占核的效果：同样 2 个工作线程、0.7 CPU 负载，三种情况下的请求延迟
+
+### 6A. 共享池，没有邻居
+
+$ kubectl logs quiet
+nproc(online)=4  affinity_cpus=4  cgroup cpu.max="max 100000"
+workers=2 rate=140/s work=5000us seconds=30  => offered load 0.70 CPU
+requests=4200  p50=5.17ms  p90=6.89ms  p99=9.76ms  p99.9=11.75ms  max=13.80ms
+cgroup cpu.stat delta: nr_periods=0 nr_throttled=0 throttled=0.0ms
+
+### 6B. 共享池，邻居 Pod（同样 request 500m）开 8 个死循环
+
+$ kubectl logs shared
+nproc(online)=4  affinity_cpus=4  cgroup cpu.max="max 100000"
+workers=2 rate=140/s work=5000us seconds=30  => offered load 0.70 CPU
+requests=4200  p50=7.06ms  p90=11.14ms  p99=20.03ms  p99.9=31.42ms  max=36.32ms
+cgroup cpu.stat delta: nr_periods=0 nr_throttled=0 throttled=0.0ms
+
+### 6C. 独占物理核 1（CPU 1、3），邻居照样跑满共享池
+
+$ kubectl logs excl
+nproc(online)=4  affinity_cpus=2  cgroup cpu.max="max 100000"
+workers=2 rate=140/s work=5000us seconds=30  => offered load 0.70 CPU
+requests=4200  p50=5.15ms  p90=7.30ms  p99=10.55ms  p99.9=12.13ms  max=14.08ms
+cgroup cpu.stat delta: nr_periods=0 nr_throttled=0 throttled=0.0ms
+
+$ kubectl get pods -o custom-columns=NAME:.metadata.name,QOS:.status.qosClass,PHASE:.status.phase
+NAME    QOS          PHASE
+excl    Guaranteed   Succeeded
+noise   Burstable    Succeeded

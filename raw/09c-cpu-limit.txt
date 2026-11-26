@@ -1,0 +1,62 @@
+
+### 0. 预先拉镜像
+
+$ sudo ctr -n k8s.io images pull docker.io/library/ubuntu:22.04 >/dev/null 2>&1; sudo ctr -n k8s.io images ls -q | grep ubuntu
+docker.io/library/ubuntu:22.04
+docker.io/library/ubuntu@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
+
+### 1. requests / limits 在 cgroup 里变成什么
+
+$ kubectl get pod req250 -o jsonpath='{.metadata.name} qos={.status.qosClass}{"\n"}'; kubectl exec req250 -- sh -c 'echo cpu.weight=$(cat /sys/fs/cgroup/cpu.weight) cpu.max=$(cat /sys/fs/cgroup/cpu.max) nproc=$(nproc)'
+req250 qos=Burstable
+cpu.weight=35 cpu.max=max 100000 nproc=4
+
+$ kubectl get pod req1 -o jsonpath='{.metadata.name} qos={.status.qosClass}{"\n"}'; kubectl exec req1 -- sh -c 'echo cpu.weight=$(cat /sys/fs/cgroup/cpu.weight) cpu.max=$(cat /sys/fs/cgroup/cpu.max) nproc=$(nproc)'
+req1 qos=Burstable
+cpu.weight=100 cpu.max=max 100000 nproc=4
+
+$ kubectl get pod lim1 -o jsonpath='{.metadata.name} qos={.status.qosClass}{"\n"}'; kubectl exec lim1 -- sh -c 'echo cpu.weight=$(cat /sys/fs/cgroup/cpu.weight) cpu.max=$(cat /sys/fs/cgroup/cpu.max) nproc=$(nproc)'
+lim1 qos=Burstable
+cpu.weight=100 cpu.max=100000 100000 nproc=4
+
+### 2. 同样的负载（平均 0.7 CPU：每秒 140 个请求 × 5ms），三种配置
+
+### 2A. 只设 requests.cpu=1，不设 limit，4 个工作线程
+
+$ kubectl logs a
+nproc(online)=4  affinity_cpus=4  cgroup cpu.max="max 100000"
+workers=4 rate=140/s work=5000us seconds=30  => offered load 0.70 CPU
+requests=4200  p50=5.10ms  p90=5.31ms  p99=6.81ms  p99.9=8.26ms  max=9.50ms
+cgroup cpu.stat delta: nr_periods=0 nr_throttled=0 throttled=0.0ms
+
+### 2B. limits.cpu=1，4 个工作线程（线程数按整机核数开）
+
+$ kubectl logs b
+nproc(online)=4  affinity_cpus=4  cgroup cpu.max="100000 100000"
+workers=4 rate=140/s work=5000us seconds=30  => offered load 0.70 CPU
+requests=4200  p50=5.10ms  p90=5.37ms  p99=18.22ms  p99.9=34.91ms  max=49.92ms
+cgroup cpu.stat delta: nr_periods=296 nr_throttled=23 throttled=381.9ms
+
+### 2C. limits.cpu=1，1 个工作线程（线程数和配额对齐）
+
+$ kubectl logs c
+nproc(online)=4  affinity_cpus=4  cgroup cpu.max="100000 100000"
+workers=1 rate=140/s work=5000us seconds=30  => offered load 0.70 CPU
+requests=4200  p50=9.09ms  p90=21.20ms  p99=40.82ms  p99.9=55.86ms  max=63.13ms
+cgroup cpu.stat delta: nr_periods=297 nr_throttled=0 throttled=0.0ms
+
+### 2D. limits.cpu=1，4 个工作线程，负载降到 0.5 CPU
+
+$ kubectl logs d
+nproc(online)=4  affinity_cpus=4  cgroup cpu.max="100000 100000"
+workers=4 rate=100/s work=5000us seconds=30  => offered load 0.50 CPU
+requests=3000  p50=5.11ms  p90=5.32ms  p99=6.14ms  p99.9=7.60ms  max=12.64ms
+cgroup cpu.stat delta: nr_periods=298 nr_throttled=3 throttled=17.6ms
+
+### 2E. limits.cpu=2，4 个工作线程，负载 0.7 CPU
+
+$ kubectl logs e
+nproc(online)=4  affinity_cpus=4  cgroup cpu.max="200000 100000"
+workers=4 rate=140/s work=5000us seconds=30  => offered load 0.70 CPU
+requests=4200  p50=5.09ms  p90=5.31ms  p99=6.62ms  p99.9=7.62ms  max=8.24ms
+cgroup cpu.stat delta: nr_periods=297 nr_throttled=0 throttled=0.0ms

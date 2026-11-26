@@ -70,6 +70,13 @@ dmesg | grep -i -E 'oom|error|drop'                     # 内核日志
 | strace | 0.14 s | 12.67 s（慢 89 倍） | [6.4](06-limits-systemd-tracing.md) |
 | mitigations=off（Sapphire Rapids） | — | 快 2~4% | [7.8](07-kernel-boot.md) |
 | tuned network-latency | 网络 p99 313 µs | 20.7 µs | [8.5](08-tuned.md) |
+| K8s `limits.cpu=1`（平均负载 0.7 CPU，4 线程） | 不设 limit：p99 6.81 ms | p99 18.22 ms，max 49.92 ms | [9.3](09-kubernetes.md) |
+| 同上，线程数对齐成 1 | — | 限流消失，p99 反而 40.82 ms | [9.3](09-kubernetes.md) |
+| 共享池里的邻居跑满 CPU → CPU Manager 独占物理核 | p99 20.03 ms | 10.55 ms（无邻居时 9.76 ms） | [9.8](09-kubernetes.md) |
+| 只独占 1 个超线程，兄弟线程被邻居占满 | 1799 Mops/s | 1580 Mops/s（-12%） | [9.8](09-kubernetes.md) |
+| Pod 默认 `ndots:5` → 结尾加点 | 一次外部域名解析 5 次查询 | 1 次 | [9.10](09-kubernetes.md) |
+| conntrack 上限 131072 → 2000（3200 个短连接） | 1.9 s，全部成功 | 209 s，79 个失败（多数是 DNS 解析失败） | [9.11](09-kubernetes.md) |
+| kube-proxy iptables → nftables（1000 个 Service） | 每次同步 59 ms，全量 289 ms | 18 ms，全量 100 ms | [9.12](09-kubernetes.md) |
 
 ---
 
@@ -166,6 +173,20 @@ dmesg | grep -i -E 'oom|error|drop'                     # 内核日志
 | 内存锁定 | `LimitMEMLOCK=infinity` | mlock、DPDK、RDMA | — | 锁定的内存不能回收 |
 | 实时优先级权限 | `LimitRTPRIO=` | 非 root 用 chrt | 不必用 root 运行 | — |
 | inotify | `fs.inotify.max_user_watches/instances` | 文件监控 | — | 每个 watch 占内核内存 |
+
+### Kubernetes（[第 9 章](09-kubernetes.md)）
+
+| 调优项 | 命令 / 位置 | 为什么 | Pros | Cons |
+|---|---|---|---|---|
+| cgroup 驱动一致 | containerd `SystemdCgroup = true`，kubelet `cgroupDriver: systemd` | 两个管理者各管一棵 cgroup 树 | 资源统计、限制一致 | 改驱动要重建节点上的 Pod |
+| CPU limit 留余量或不设 | Pod `resources.limits.cpu` | 配额太紧造成 CFS 限流，p99 暴涨 | 去掉限流毛刺 | 不设 limit 时邻居可能用满空闲 CPU |
+| 预留资源 | kubelet `kubeReserved`、`systemReserved` | 保护 kubelet、containerd、sshd | 节点不会被 Pod 拖垮 | 可分配资源变少 |
+| 驱逐阈值 | kubelet `evictionHard`/`evictionSoft` | 先驱逐、后 OOM | 有序、可预测 | 阈值太高浪费内存 |
+| 独占 CPU | kubelet `cpuManagerPolicy: static`、`reservedSystemCPUs`、`full-pcpus-only` | 邻居抢 CPU、超线程干扰 | p99 回到无邻居水平 | 共享池变小；改策略要腾空节点 |
+| Pod sysctl | Pod `securityContext.sysctls`，kubelet `allowedUnsafeSysctls` | 网络参数按命名空间隔离 | 每个服务单独调 | 不安全的 sysctl 要在节点上放行 |
+| DNS ndots | Pod `dnsConfig.options`、域名结尾加点、NodeLocal DNSCache | 外部域名一次解析变 5~10 次查询 | CoreDNS 负载下降 | 短名字跨命名空间访问失效 |
+| conntrack 上限 | kube-proxy `conntrack.maxPerCore`、`min` | 表满丢包 | 不再丢新连接 | 每条记录约 300 字节内存 |
+| kube-proxy 模式 | kube-proxy `mode: nftables` | Service 多时 iptables 规则多、同步慢 | 规则少、增量更新 | 需要较新的内核和 K8s；部分网络插件不兼容 |
 
 ---
 
@@ -279,9 +300,18 @@ kernel.pid_max = 4194304
 vm.max_map_count = 262144
 net.core.somaxconn = 32768
 net.ipv4.ip_forward = 1
-net.netfilter.nf_conntrack_max = 1048576     # 大量 Service / 连接时
+net.netfilter.nf_conntrack_max = 1048576     # 大量 Service / 连接时；kube-proxy 只会往上调，不会往下调
 # 关键：查容器的 cpu.stat nr_throttled；延迟敏感的 Pod 用 CPU Manager static 策略（独占核）、不设 CPU limit 或设得足够大
 ```
+
+kubelet 和 Pod 这一层的配置见 [第 9 章](09-kubernetes.md) 末尾的“推荐配置”。最重要的几条：
+
+- containerd 的 `SystemdCgroup = true`，和 kubelet 的 `cgroupDriver: systemd` 一致（[9.1](09-kubernetes.md)）。
+- 必设 `kubeReserved`、`systemReserved`，`evictionHard: memory.available` 调到 500Mi 以上（[9.6](09-kubernetes.md)、[9.7](09-kubernetes.md)）。
+- 延迟敏感服务：Guaranteed + 整数 CPU + `cpuManagerPolicy: static`，超线程机器加 `full-pcpus-only`（[9.8](09-kubernetes.md)）。
+- CPU limit 留 2 倍左右余量，或者只设 requests（[9.3](09-kubernetes.md)）。
+- 网络参数要在 Pod 的 `securityContext.sysctls` 里设，宿主机上调了 Pod 里看不到（[9.9](09-kubernetes.md)）。
+- 调外部域名多的服务设 `ndots: 2`，或部署 NodeLocal DNSCache（[9.10](09-kubernetes.md)）。
 
 ### 场景 G：广告系统，按组件反查
 
@@ -289,13 +319,13 @@ net.netfilter.nf_conntrack_max = 1048576     # 大量 Service / 连接时
 
 | 组件 | 最常见的问题 | 先看这几节 |
 |---|---|---|
-| 竞价服务 | K8s CPU 限额造成 p99 毛刺；和离线任务混部被抢 CPU；线程太多导致上下文切换风暴；fd 上限 | [2.7](02-cpu.md)、[1.4](01-observability.md)、[1.3](01-observability.md)、[6.1](06-limits-systemd-tracing.md)、[6.6](06-limits-systemd-tracing.md) |
+| 竞价服务 | K8s CPU 限额造成 p99 毛刺；和离线任务混部被抢 CPU；线程太多导致上下文切换风暴；fd 上限；Pod 里 somaxconn 没生效；DNS 查询放大 | [9.3](09-kubernetes.md)、[9.8](09-kubernetes.md)、[2.7](02-cpu.md)、[1.4](01-observability.md)、[1.3](01-observability.md)、[6.1](06-limits-systemd-tracing.md)、[9.9](09-kubernetes.md)、[9.10](09-kubernetes.md) |
 | 特征 / 模型服务 | 扇出放大尾延迟；大页和 TLB；超线程兄弟拖慢；NUMA 远端访问；tuned 预设误关 THP | [5.3](05-network.md)、[3.1](03-memory.md)、[2.4](02-cpu.md)、[3.7](03-memory.md)、[8.6](08-tuned.md) |
 | 频控 / 画像缓存（Redis、RocksDB） | 云盘 IOPS 上限；和日志共用一块盘；THP 膨胀；fork 失败 | [1.6](01-observability.md)、[4.2](04-disk-io.md)、[4.3](04-disk-io.md)、[3.1](03-memory.md)、[3.5](03-memory.md) |
-| 曝光 / 点击监测 | accept 队列溢出（丢曝光就是丢钱）；PPS 限额；单核软中断打满 | [5.10](05-network.md)、[5.1](05-network.md)、[5.11](05-network.md)、[1.9](01-observability.md) |
+| 曝光 / 点击监测 | accept 队列溢出（丢曝光就是丢钱）；PPS 限额；单核软中断打满；K8s 节点 conntrack 表被短连接占满 | [5.10](05-network.md)、[5.1](05-network.md)、[5.11](05-network.md)、[1.9](01-observability.md)、[9.11](09-kubernetes.md) |
 | 日志管道 / Kafka | 脏页积累造成刷盘风暴；单流和突发带宽限制；跨地域缓冲区；GRO 被关 | [3.3](03-memory.md)、[5.2](05-network.md)、[5.5](05-network.md)、[5.8](05-network.md)、[4.8](04-disk-io.md) |
 | 计费与预算 | 每条 fsync 限制吞吐；和日志抢盘；UDP 指标丢包导致对账不平 | [4.5](04-disk-io.md)、[3.3](03-memory.md)、[5.9](05-network.md) |
-| 离线训练与报表 | 抢占在线服务的 CPU、内存、磁盘；预读被误调小；OOM 被杀 | [2.5](02-cpu.md)、[3.4](03-memory.md)、[4.7](04-disk-io.md)、[4.4](04-disk-io.md)、[3.6](03-memory.md) |
+| 离线训练与报表 | 抢占在线服务的 CPU、内存、磁盘；预读被误调小；OOM 被杀；K8s 上 QoS 和驱逐顺序没设对，在线服务先被杀 | [2.5](02-cpu.md)、[3.4](03-memory.md)、[4.7](04-disk-io.md)、[4.4](04-disk-io.md)、[3.6](03-memory.md)、[9.4](09-kubernetes.md)、[9.7](09-kubernetes.md) |
 
 **广告系统一般不需要的**：时钟中断（[2.9](02-cpu.md)）、启动参数级的 CPU 隔离（[第 7 章](07-kernel-boot.md)）、新 CPU 上的 `mitigations=off`。这些是为以微秒计的系统准备的，竞价的预算以毫秒计，投入产出比太低。
 
@@ -343,3 +373,9 @@ net.netfilter.nf_conntrack_max = 1048576     # 大量 Service / 连接时
 | perf 事件在虚拟机上不支持 | `<not supported>` | 先确认事件可用 |
 | 短时间基准测试 | 被突发额度、缓存误导 | 测试至少跑 10~15 秒以上 |
 | 程序自己改了设置 | OOM 分数不是配置的值 | 检查运行中进程的实际值 |
+| containerd 默认 `SystemdCgroup = false` | kubelet 配了 systemd 驱动，实际却用 cgroupfs | 改 containerd 配置，kubelet 以 CRI 报告的驱动为准 |
+| `reservedSystemCPUs=0,2` | 可分配 CPU 从 4 变成 2，2 CPU 的 Pod 一直 Pending | 小节点留 1 个 CPU；它会覆盖 kube/systemReserved 的 CPU |
+| 改 `cpuManagerPolicy` | kubelet 起不来 | 先腾空节点，删掉 `/var/lib/kubelet/cpu_manager_state` |
+| 宿主机上调 somaxconn | Pod 里还是 4096 | 在 Pod 的 `securityContext.sysctls` 里设，kubelet 放行 `allowedUnsafeSysctls` |
+| 手动调小 `nf_conntrack_max` | kube-proxy 重启后被改回 | kube-proxy 用 `conntrack.maxPerCore` / `min` 控制 |
+| busybox 里 `time ( … )` | 没有输出 | 在宿主机上计时 |
