@@ -1,0 +1,33 @@
+
+### 3.0 SCHED_OTHER 线程默认的 timer slack
+
+$ cat /proc/self/timerslack_ns
+50000
+
+$ sudo chrt -f 10 cat /proc/self/timerslack_ns
+0
+
+### 3'. 空闲 + SCHED_OTHER
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other 2>&1 | grep T:
+T: 0 ( 4275) P: 0 I:200 C:  75000 Min:     18 Act:   53 Avg:   46 Max:     175
+
+### 3'' 空闲 + SCHED_FIFO 90（对照）
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 -p90 2>&1 | grep T:
+T: 0 ( 4280) P:90 I:200 C:  75000 Min:      3 Act:    4 Avg:    3 Max:       8
+
+### 3a'. 满载 + SCHED_OTHER
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other 2>&1 | grep T:
+T: 0 ( 4295) P: 0 I:200 C:  71790 Min:      4 Act:   55 Avg:   63 Max:    4952
+
+### 3b'. 满载 + SCHED_FIFO 90
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 -p90 2>&1 | grep T:
+T: 0 ( 4300) P:90 I:200 C:  75000 Min:      3 Act:    4 Avg:    4 Max:      37
+
+### 3c'. 噪声绑在 0/2，SCHED_OTHER 独占核 3
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other 2>&1 | grep T:
+T: 0 ( 4317) P: 0 I:200 C:  74995 Min:     16 Act:   54 Avg:   53 Max:     647

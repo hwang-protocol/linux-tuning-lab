@@ -1,0 +1,21 @@
+
+### 2'. 坑：普通启动的进程亲和只有 0,2
+
+$ taskset -cp $$; grep Cpus_allowed_list /proc/1/status
+pid 1311's current affinity list: 0,2
+Cpus_allowed_list:	0,2
+
+### 2a. 满载（8 个计算进程，自动只在 0/2 上），隔离核 3 上的普通线程
+
+$ sudo taskset -c 3 cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other 2>&1 | grep T:
+T: 0 ( 1327) P: 0 I:200 C:  75000 Min:      5 Act:   53 Avg:   53 Max:      63
+
+### 2b. 同上，FIFO 90
+
+$ sudo taskset -c 3 cyclictest -m -q -i 200 -D 15 -t1 -a3 -p90 2>&1 | grep T:
+T: 0 ( 1332) P:90 I:200 C:  75000 Min:      3 Act:    4 Avg:    3 Max:      25
+
+### 2c. 对照：非隔离核 2 上的 FIFO 90（和计算进程挤在一起）
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a2 -p90 2>&1 | grep T:
+T: 0 ( 1337) P:90 I:200 C:  75000 Min:      4 Act:    5 Avg:    4 Max:      29

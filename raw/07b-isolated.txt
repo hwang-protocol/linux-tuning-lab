@@ -1,0 +1,137 @@
+perf version 6.8.12
+
+$ cat /proc/cmdline | sed 's/root=[^ ]*/root=.../'
+BOOT_IMAGE=/boot/vmlinuz-6.8.0-1070-aws root=... ro console=tty1 console=ttyS0 nvme_core.io_timeout=4294967295 isolcpus=managed_irq,domain,1,3 nohz_full=1,3 rcu_nocbs=1,3 irqaffinity=0,2 panic=-1
+
+$ cat /sys/devices/system/cpu/isolated /sys/devices/system/cpu/nohz_full
+1,3
+1,3
+
+$ for c in 0 1 2 3; do printf 'cpu%s threads=%s\n' $c $(ps -eLo psr | awk -v c=$c '$1==c' | wc -l); done
+cpu0 threads=102
+cpu1 threads=6
+cpu2 threads=94
+cpu3 threads=6
+
+$ ps -eo pid,psr,comm | grep -E 'rcuo|rcu_' | head -n 8
+      4   0 kworker/R-rcu_g
+      5   0 kworker/R-rcu_p
+     13   0 rcu_tasks_rude_kthread
+     14   2 rcu_tasks_trace_kthread
+     16   2 rcu_sched
+     17   0 rcuog/0
+     18   0 rcuos/0
+     28   0 rcuos/1
+
+$ for i in $(awk -F: '/PCI-MSIX/ {print $1}' /proc/interrupts); do echo irq$i affinity=$(cat /proc/irq/$i/smp_affinity_list) effective=$(cat /proc/irq/$i/effective_affinity_list); done
+irq24 affinity=0,2 effective=2
+irq25 affinity=0,2 effective=0
+irq26 affinity=0,2 effective=2
+irq27 affinity=0,2 effective=0
+irq28 affinity=0,2 effective=2
+irq29 affinity=0,2 effective=0
+irq30 affinity=0,2 effective=2
+irq31 affinity=0,2 effective=0
+irq32 affinity=0,2 effective=2
+irq33 affinity=0,2 effective=0
+irq34 affinity=0,2 effective=2
+irq35 affinity=0,2 effective=0
+irq36 affinity=0,2 effective=2
+irq37 affinity=0,2 effective=0
+irq38 affinity=0,2 effective=2
+irq39 affinity=0,2 effective=0
+irq40 affinity=0,2 effective=2
+irq41 affinity=0,2 effective=0
+irq42 affinity=0,2 effective=2
+irq43 affinity=0,2 effective=0
+irq44 affinity=0,2 effective=2
+irq45 affinity=0,2 effective=0
+irq46 affinity=0,2 effective=2
+irq47 affinity=0,2 effective=0
+irq48 affinity=0,2 effective=2
+irq49 affinity=0,2 effective=0
+irq50 affinity=0,2 effective=2
+irq51 affinity=0,2 effective=0
+irq52 affinity=0,2 effective=2
+irq53 affinity=0,2 effective=0
+irq54 affinity=0,2 effective=2
+irq55 affinity=0,2 effective=0
+irq56 affinity=0,2 effective=2
+irq57 affinity=0,2 effective=0
+irq58 affinity=0,2 effective=2
+irq59 affinity=0,2 effective=0
+irq60 affinity=0,2 effective=2
+irq61 affinity=0,2 effective=0
+irq62 affinity=0,2 effective=2
+irq63 affinity=0,2 effective=2
+irq64 affinity=0,2 effective=2
+irq65 affinity=1,3 effective=3
+irq66 affinity=0,2 effective=2
+irq67 affinity=0,2 effective=0
+irq68 affinity=0,2 effective=2
+irq69 affinity=0,2 effective=0
+irq70 affinity=0,2 effective=2
+
+### 1. 不绑核的负载不会跑到隔离核上
+
+$ mpstat -P ALL 1 2 | grep Average
+Average:     CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest  %gnice   %idle
+Average:     all   50.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00   50.00
+Average:       0  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+Average:       1    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+Average:       2  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+Average:       3    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+
+### 2. 满载时，隔离核 3 上的普通线程
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other 2>&1 | grep T:
+[exit 1]
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 -p90 2>&1 | grep T:
+[exit 1]
+
+### 3. nohz_full：核上只有一个任务时，时钟中断几乎停掉
+
+$ a=$(grep LOC /proc/interrupts); sleep 5; b=$(grep LOC /proc/interrupts); echo $a; echo $b
+LOC: 50102 571 38849 573 Local timer interrupts
+LOC: 55106 571 38918 573 Local timer interrupts
+
+### 3b. 核上有两个任务时，时钟中断又回来了
+
+$ a=$(grep LOC /proc/interrupts); sleep 5; b=$(grep LOC /proc/interrupts); echo $a; echo $b
+LOC: 60134 571 39009 2579 Local timer interrupts
+LOC: 65137 571 39072 7581 Local timer interrupts
+
+### 4. 坑：隔离核之间没有负载均衡
+
+$ ps -o pid,psr,pcpu,comm -C stress-ng
+    PID PSR %CPU COMMAND
+   1113   1  0.0 stress-ng
+   1116   1 49.6 stress-ng
+   1117   1 49.6 stress-ng
+
+$ mpstat -P 1,3 1 2 | grep Average
+Average:     CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest  %gnice   %idle
+Average:       1  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+Average:       3    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+
+### 4b. 对照：普通核 0,2 之间会自动均衡
+
+$ ps -o pid,psr,pcpu,comm -C stress-ng
+    PID PSR %CPU COMMAND
+   1122   0  0.0 stress-ng
+   1124   2  100 stress-ng
+   1125   0  100 stress-ng
+
+### 5. 漏洞缓解开着时的系统调用开销（基线）
+
+$ perf bench syscall basic 2>&1 | tail -n 2
+       0.101609 usecs/op
+        9841638 ops/sec
+
+$ taskset -c 0 perf bench sched pipe -l 300000 2>&1 | tail -n 2
+       2.678293 usecs/op
+         373372 ops/sec
+
+$ dd if=/dev/zero of=/dev/null bs=64 count=3000000 2>&1 | tail -n 1
+192000000 bytes (192 MB, 183 MiB) copied, 0.887636 s, 216 MB/s

@@ -1,0 +1,215 @@
+
+### 1. 现状
+
+$ free -m
+               total        used        free      shared  buff/cache   available
+Mem:            7780         243        6299           2        1238        7266
+Swap:              0           0           0
+
+$ grep -E 'MemTotal|MemAvailable|^Cached|Dirty|Writeback:|AnonHugePages|HugePages_Total|Hugepagesize|CommitLimit|Committed_AS' /proc/meminfo
+MemTotal:        7966756 kB
+MemAvailable:    7440688 kB
+Cached:          1165016 kB
+Dirty:              1092 kB
+Writeback:             0 kB
+CommitLimit:     3983376 kB
+Committed_AS:     499056 kB
+AnonHugePages:         0 kB
+HugePages_Total:       0
+Hugepagesize:       2048 kB
+
+$ sysctl vm.swappiness vm.dirty_ratio vm.dirty_background_ratio vm.dirty_expire_centisecs vm.overcommit_memory vm.overcommit_ratio vm.min_free_kbytes vm.vfs_cache_pressure vm.zone_reclaim_mode vm.nr_hugepages
+vm.swappiness = 60
+vm.dirty_ratio = 20
+vm.dirty_background_ratio = 10
+vm.dirty_expire_centisecs = 3000
+vm.overcommit_memory = 0
+vm.overcommit_ratio = 50
+vm.min_free_kbytes = 67584
+vm.vfs_cache_pressure = 100
+vm.zone_reclaim_mode = 0
+vm.nr_hugepages = 0
+
+$ numactl -H
+available: 1 nodes (0)
+node 0 cpus: 0 1 2 3
+node 0 size: 7780 MB
+node 0 free: 6298 MB
+node distances:
+node   0 
+  0:  10 
+
+### 2. 透明大页 THP：4GB 随机访问
+
+$ cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag
+always [madvise] never
+always defer defer+madvise [madvise] never
+
+$ echo never | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; sudo perf stat -e page-faults,dTLB-load-misses,dTLB-store-misses ./tlb 4096 0 2>&1 | grep -E 'mode=|Rss|AnonHuge|page-faults|dTLB|elapsed'
+mode=0 size=4096MB touch=1.586s random_50M=0.782s (15.6 ns/access) sum=7957419012188237952
+Rss:             4196040 kB
+AnonHugePages:         0 kB
+           1048638      page-faults                                                           
+          51001150      dTLB-load-misses                                                      
+          15551128      dTLB-store-misses                                                     
+       2.507854985 seconds time elapsed
+
+$ echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; sudo perf stat -e page-faults,dTLB-load-misses,dTLB-store-misses ./tlb 4096 0 2>&1 | grep -E 'mode=|Rss|AnonHuge|page-faults|dTLB|elapsed'
+mode=0 size=4096MB touch=0.716s random_50M=0.607s (12.1 ns/access) sum=7957419012188237952
+Rss:             4196036 kB
+AnonHugePages:   4194304 kB
+              2110      page-faults                                                           
+          28747355      dTLB-load-misses                                                      
+             56255      dTLB-store-misses                                                     
+       1.334976813 seconds time elapsed
+
+$ echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null; sudo perf stat -e page-faults,dTLB-load-misses ./tlb 4096 0 2>&1 | grep -E 'mode=|AnonHuge|page-faults|dTLB'
+mode=0 size=4096MB touch=1.584s random_50M=0.781s (15.6 ns/access) sum=7957419012188237952
+AnonHugePages:         0 kB
+           1048637      page-faults                                                           
+          51004423      dTLB-load-misses                                                      
+
+$ sudo perf stat -e page-faults,dTLB-load-misses ./tlb 4096 1 2>&1 | grep -E 'mode=|AnonHuge|page-faults|dTLB'
+mode=1 size=4096MB touch=0.716s random_50M=0.608s (12.2 ns/access) sum=7957419012188237952
+AnonHugePages:   4194304 kB
+              2110      page-faults                                                           
+          30182961      dTLB-load-misses                                                      
+
+$ grep -E 'thp_fault_alloc|thp_collapse_alloc|thp_fault_fallback ' /proc/vmstat
+thp_fault_alloc 4096
+thp_fault_fallback 0
+thp_collapse_alloc 0
+thp_collapse_alloc_failed 0
+
+### 3. 显式大页 hugetlbfs（开机预留）
+
+$ sudo sysctl -w vm.nr_hugepages=2100; grep -E 'HugePages_(Total|Free)' /proc/meminfo; free -m | head -n 2
+vm.nr_hugepages = 2100
+HugePages_Total:    2100
+HugePages_Free:     2100
+               total        used        free      shared  buff/cache   available
+Mem:            7780        4642        1899           2        1238        2867
+
+$ sudo perf stat -e page-faults,dTLB-load-misses ./tlb 4096 2 2>&1 | grep -E 'mode=|page-faults|dTLB'
+mode=2 size=4096MB touch=0.568s random_50M=0.606s (12.1 ns/access) sum=7957419012188237952
+              2109      page-faults                                                           
+          28984312      dTLB-load-misses                                                      
+
+$ sudo sysctl -w vm.nr_hugepages=0; grep HugePages_Total /proc/meminfo
+vm.nr_hugepages = 0
+HugePages_Total:       0
+
+### 4. 页缓存：同一个文件冷读 vs 热读
+
+$ dd if=/dev/urandom of=/home/ubuntu/big.bin bs=1M count=2048 status=none; sync; ls -lh /home/ubuntu/big.bin
+-rw-rw-r-- 1 ubuntu ubuntu 2.0G Nov 26 11:16 /home/ubuntu/big.bin
+
+$ sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; fincore /home/ubuntu/big.bin
+RES PAGES SIZE FILE
+ 0B     0   2G /home/ubuntu/big.bin
+
+$ dd if=/home/ubuntu/big.bin of=/dev/null bs=1M 2>&1 | tail -n 1
+2147483648 bytes (2.1 GB, 2.0 GiB) copied, 16.0544 s, 134 MB/s
+
+$ fincore /home/ubuntu/big.bin
+RES  PAGES SIZE FILE
+ 2G 524288   2G /home/ubuntu/big.bin
+
+$ dd if=/home/ubuntu/big.bin of=/dev/null bs=1M 2>&1 | tail -n 1
+2147483648 bytes (2.1 GB, 2.0 GiB) copied, 0.302968 s, 7.1 GB/s
+
+### 5. 脏页回写：dirty_ratio 默认值 vs 限制成 64MB
+
+$ sudo sysctl -w vm.dirty_ratio=20 vm.dirty_background_ratio=10 >/dev/null; rm -f /home/ubuntu/w.bin; sync; (dd if=/dev/zero of=/home/ubuntu/w.bin bs=1M count=1500 2>&1 | tail -n 1); grep -E '^Dirty|Writeback:' /proc/meminfo; /usr/bin/time -f 'sync took %es' sync
+1572864000 bytes (1.6 GB, 1.5 GiB) copied, 2.26282 s, 695 MB/s
+Dirty:           1175740 kB
+Writeback:         16384 kB
+sync took 9.21s
+
+$ sudo sysctl -w vm.dirty_bytes=67108864 vm.dirty_background_bytes=16777216; rm -f /home/ubuntu/w.bin; sync; (dd if=/dev/zero of=/home/ubuntu/w.bin bs=1M count=1500 2>&1 | tail -n 1); grep -E '^Dirty|Writeback:' /proc/meminfo; /usr/bin/time -f 'sync took %es' sync
+vm.dirty_bytes = 67108864
+vm.dirty_background_bytes = 16777216
+1572864000 bytes (1.6 GB, 1.5 GiB) copied, 11.4835 s, 137 MB/s
+Dirty:             36884 kB
+Writeback:         12288 kB
+sync took 0.37s
+
+$ sudo sysctl -w vm.dirty_ratio=20 vm.dirty_background_ratio=10; rm -f /home/ubuntu/w.bin
+vm.dirty_ratio = 20
+vm.dirty_background_ratio = 10
+
+### 6. swap 与 swappiness：页缓存 4GB + 申请 5.5GB 匿名内存
+
+$ sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile && swapon --show
+NAME      TYPE SIZE USED PRIO
+/swapfile file   2G   0B   -2
+
+$ sudo swapoff -a && sudo swapon /swapfile; sudo sysctl -w vm.swappiness=100; cat /home/ubuntu/cache.bin /home/ubuntu/big.bin > /dev/null; free -m | head -n 3
+vm.swappiness = 100
+               total        used        free      shared  buff/cache   available
+Mem:            7780         261        1122           2        6396        7213
+Swap:           2047           0        2047
+
+$ free -m | head -n 3; grep -E 'pswpout' /proc/vmstat
+               total        used        free      shared  buff/cache   available
+Mem:            7780        5721         195           4        1862        1803
+Swap:           2047           1        2046
+pswpout 161
+
+$ sudo swapoff -a && sudo swapon /swapfile; sudo sysctl -w vm.swappiness=1; cat /home/ubuntu/cache.bin /home/ubuntu/big.bin > /dev/null; free -m | head -n 3
+vm.swappiness = 1
+               total        used        free      shared  buff/cache   available
+Mem:            7780         234        1256           2        6289        7292
+Swap:           2047           0        2047
+
+$ free -m | head -n 3; grep -E 'pswpout' /proc/vmstat
+               total        used        free      shared  buff/cache   available
+Mem:            7780        5716         213           4        1850        1809
+Swap:           2047          27        2020
+pswpout 7112
+
+### 6b. MemoryHigh：超过软上限时被节流（不是被杀）
+
+$ sudo sysctl -w vm.swappiness=60; sudo systemd-run --unit=lt-high -p MemoryHigh=300M stress-ng --vm 1 --vm-bytes 600M --vm-keep --timeout 15 -q; sleep 10; cd /sys/fs/cgroup/system.slice/lt-high.service && echo memory.current=$(cat memory.current) swap.current=$(cat memory.swap.current); grep high memory.events; cat memory.pressure
+vm.swappiness = 60
+Running as unit: lt-high.service
+memory.current=313974784 swap.current=632307712
+high 1805
+some avg10=5.79 avg60=1.93 avg300=0.44 total=1391247
+full avg10=5.79 avg60=1.93 avg300=0.44 total=1391247
+
+$ sudo swapoff /swapfile && sudo rm -f /swapfile /home/ubuntu/cache.bin; swapon --show; echo swap removed
+swap removed
+
+### 7. overcommit：只申请不使用
+
+$ grep -E 'CommitLimit|Committed_AS' /proc/meminfo
+CommitLimit:     3983376 kB
+Committed_AS:     499644 kB
+
+$ sudo sysctl -w vm.overcommit_memory=0 >/dev/null; ./overcommit 5; ./overcommit 20
+mmap 5G: OK
+mmap 20G: FAILED (Cannot allocate memory)
+
+$ sudo sysctl -w vm.overcommit_memory=1 >/dev/null; ./overcommit 5; ./overcommit 20
+mmap 5G: OK
+mmap 20G: OK
+
+$ sudo sysctl -w vm.overcommit_memory=2 vm.overcommit_ratio=50 >/dev/null; grep CommitLimit /proc/meminfo; ./overcommit 3; ./overcommit 5
+CommitLimit:     3983376 kB
+mmap 3G: OK
+mmap 5G: FAILED (Cannot allocate memory)
+
+$ sudo sysctl -w vm.overcommit_memory=0 vm.overcommit_ratio=50
+vm.overcommit_memory = 0
+vm.overcommit_ratio = 50
+
+### 8. OOM 优先级
+
+$ for p in $(pgrep -x sshd | head -n 1) $(pgrep -x systemd | head -n 1) $$; do printf '%-10s score=%s adj=%s\n' $(cat /proc/$p/comm) $(cat /proc/$p/oom_score) $(cat /proc/$p/oom_score_adj); done
+sshd       score=0 adj=-1000
+systemd    score=0 adj=0
+bash       score=666 adj=0
+
+$ systemctl show ssh -p OOMScoreAdjust
+OOMScoreAdjust=0

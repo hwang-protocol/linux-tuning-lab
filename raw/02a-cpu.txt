@@ -1,0 +1,235 @@
+
+### 1. 拓扑与频率
+
+$ lscpu -e
+CPU NODE SOCKET CORE L1d:L1i:L2:L3 ONLINE
+  0    0      0    0 0:0:0:0          yes
+  1    0      0    1 1:1:1:0          yes
+  2    0      0    0 0:0:0:0          yes
+  3    0      0    1 1:1:1:0          yes
+
+$ cat /sys/devices/system/cpu/cpu{0,1}/topology/thread_siblings_list
+0,2
+1,3
+
+$ ls /sys/devices/system/cpu/cpu0/cpufreq 2>&1; grep MHz /proc/cpuinfo
+ls: cannot access '/sys/devices/system/cpu/cpu0/cpufreq': No such file or directory
+cpu MHz		: 3641.182
+cpu MHz		: 3693.076
+cpu MHz		: 3695.719
+cpu MHz		: 2400.000
+
+### 2. C-state（CPU 空闲时的省电深度）
+
+$ cat /sys/devices/system/cpu/cpuidle/current_driver
+intel_idle
+
+$ for s in /sys/devices/system/cpu/cpu3/cpuidle/state*; do printf '%s %-5s latency=%sus usage=%s\n' $(basename $s) $(cat $s/name) $(cat $s/latency) $(cat $s/usage); done
+state0 POLL  latency=0us usage=616
+state1 C1    latency=1us usage=829
+state2 C1E   latency=2us usage=49907
+state3 C6    latency=190us usage=103655
+
+### 2a. 允许深睡（--laptop 不锁 /dev/cpu_dma_latency）
+
+$ sudo cyclictest -m -q -i 200 -D 10 -t1 -a3 -p90 --laptop
+WARN: not setting cpu_dma_latency to save battery power
+T: 0 ( 3643) P:90 I:200 C:  50000 Min:      2 Act:    3 Avg:    3 Max:      15
+
+$ for s in /sys/devices/system/cpu/cpu3/cpuidle/state*; do printf '%s %-5s usage=%s\n' $(basename $s) $(cat $s/name) $(cat $s/usage); done
+state0 POLL  usage=616
+state1 C1    usage=829
+state2 C1E   usage=113121
+state3 C6    usage=103689
+
+### 2b. 禁止深睡（cyclictest 默认往 /dev/cpu_dma_latency 写 0）
+
+$ sudo cyclictest -m -q -i 200 -D 10 -t1 -a3 -p90
+# /dev/cpu_dma_latency set to 0us
+T: 0 ( 3659) P:90 I:200 C:  50000 Min:      3 Act:    3 Avg:    3 Max:     103
+
+### 2c. 也可以手动关掉某个 C-state
+
+$ echo 1 | sudo tee /sys/devices/system/cpu/cpu3/cpuidle/state3/disable; cat /sys/devices/system/cpu/cpu3/cpuidle/state3/{name,disable}
+1
+C6
+1
+
+$ sudo cyclictest -m -q -i 200 -D 10 -t1 -a3 -p90 --laptop
+WARN: not setting cpu_dma_latency to save battery power
+T: 0 ( 3666) P:90 I:200 C:  50000 Min:      3 Act:    3 Avg:    3 Max:      16
+
+$ echo 0 | sudo tee /sys/devices/system/cpu/cpu3/cpuidle/state3/disable
+0
+
+### 3. 调度抖动：后台满载时，一个普通线程要等多久
+
+$ sudo cyclictest -m -q -i 200 -D 10 -t1 -a3 -p0
+defaulting realtime priority to 2
+# /dev/cpu_dma_latency set to 0us
+T: 0 ( 3675) P: 2 I:200 C:  50000 Min:      3 Act:    3 Avg:    3 Max:      10
+
+### 3a. 满载 + 普通调度（SCHED_OTHER）
+
+$ sudo cyclictest -m -q -i 200 -D 10 -t1 -a3 -p0
+defaulting realtime priority to 2
+# /dev/cpu_dma_latency set to 0us
+T: 0 ( 3688) P: 2 I:200 C:  50000 Min:      3 Act:    5 Avg:    4 Max:     145
+
+### 3b. 满载 + 实时调度（SCHED_FIFO 优先级 90）
+
+$ sudo cyclictest -m -q -i 200 -D 10 -t1 -a3 -p90
+# /dev/cpu_dma_latency set to 0us
+T: 0 ( 3691) P:90 I:200 C:  50000 Min:      4 Act:    4 Avg:    4 Max:      24
+
+### 3c. 满载但噪声绑在核 0/2，测量线程独占核 3
+
+$ sudo cyclictest -m -q -i 200 -D 10 -t1 -a3 -p0
+defaulting realtime priority to 2
+# /dev/cpu_dma_latency set to 0us
+T: 0 ( 3704) P: 2 I:200 C:  50000 Min:      3 Act:    3 Avg:    3 Max:      12
+
+### 4. 超线程：同一物理核上的兄弟线程会互相拖慢
+
+$ stress-ng --cpu 1 --cpu-method matrixprod --metrics-brief -t 6 --taskset 3 2>&1 | grep -E ' cpu +[0-9]'
+stress-ng: info:  [3706] cpu                2813      6.00      6.00      0.00       468.75         468.83
+
+### 4a. 兄弟线程 cpu1 也在算
+
+$ stress-ng --cpu 1 --cpu-method matrixprod --metrics-brief -t 6 --taskset 3 2>&1 | grep -E ' cpu +[0-9]'
+stress-ng: info:  [3713] cpu                1189      6.00      6.00      0.00       198.04         198.17
+
+### 4b. 别的物理核 cpu0 在算
+
+$ stress-ng --cpu 1 --cpu-method matrixprod --metrics-brief -t 6 --taskset 3 2>&1 | grep -E ' cpu +[0-9]'
+stress-ng: info:  [3720] cpu                2812      6.00      6.00      0.00       468.59         468.67
+
+### 5. nice：同一个核上，nice 0 和 nice 19 怎么分 CPU
+
+$ ps -o pid,ni,psr,pcpu,comm -C stress-ng --sort=-pcpu | head -n 5
+    PID  NI PSR %CPU COMMAND
+   3726   0   1 98.5 stress-ng
+   3727  19   1  1.0 stress-ng
+   3723   0   1  0.0 stress-ng
+   3724  19   1  0.0 stress-ng
+
+$ pidstat -u -C stress-ng 2 1 | grep Average
+Average:      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+Average:     1000      3726   98.51    0.00    0.00    1.49   98.51     -  stress-ng
+Average:     1000      3727    1.49    0.00    0.00  101.99    1.49     -  stress-ng
+
+### 6. 实时调度的保险丝：sched_rt_runtime_us
+
+$ sysctl kernel.sched_rt_period_us kernel.sched_rt_runtime_us
+kernel.sched_rt_period_us = 1000000
+kernel.sched_rt_runtime_us = 950000
+
+$ ps -eo pid,cls,rtprio,psr,comm | grep -E 'CLS|stress-ng'
+    PID CLS RTPRIO PSR COMMAND
+   3737  FF     50   1 stress-ng
+   3738  FF     50   1 stress-ng
+
+$ pidstat -u -C stress-ng 3 1 | grep Average
+Average:      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+Average:        0      3738   95.00    0.00    0.00    5.33   95.00     -  stress-ng
+
+### 7. cgroup v2：CPUQuota（cpu.max）和 AllowedCPUs（cpuset）
+Running as unit: lt-quota.service
+
+$ systemctl show lt-quota -p CPUQuotaPerSecUSec -p AllowedCPUs
+CPUQuotaPerSecUSec=500ms
+AllowedCPUs=2
+
+$ cat /sys/fs/cgroup/system.slice/lt-quota.service/cpu.max /sys/fs/cgroup/system.slice/lt-quota.service/cpuset.cpus
+50000 100000
+2
+
+$ pidstat -u -C stress-ng 3 1 | grep Average
+Average:      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+Average:        0      3749   50.00    0.00    0.00   50.00   50.00     -  stress-ng
+
+$ cat /sys/fs/cgroup/system.slice/lt-quota.service/cpu.stat
+usage_usec 3550424
+user_usec 3547430
+system_usec 2994
+core_sched.force_idle_usec 0
+nr_periods 70
+nr_throttled 70
+throttled_usec 3453039
+nr_bursts 0
+burst_usec 0
+
+### 8. 上下文切换的代价：两个进程同核 vs 跨核
+
+$ perf bench sched pipe -l 200000 2>&1 | tail -n 3
+
+       6.731795 usecs/op
+         148548 ops/sec
+
+$ taskset -c 1 perf bench sched pipe -l 200000 2>&1 | tail -n 3
+
+       2.620070 usecs/op
+         381669 ops/sec
+
+$ perf bench sched pipe -l 200000 -T 2>&1 | tail -n 3
+
+       6.421175 usecs/op
+         155734 ops/sec
+
+### 9. 系统调用开销与 CPU 漏洞缓解（重启前基线）
+
+$ grep -r . /sys/devices/system/cpu/vulnerabilities/ | sed 's#.*/##'
+ Automatic IBRS; IBPB: conditional; PBRSB-eIBRS: SW sequence; BHI: BHI_DIS_S
+indirect_target_selection:Not affected
+itlb_multihit:Not affected
+vmscape:Not affected
+mmio_stale_data:Not affected
+mds:Not affected
+reg_file_data_sampling:Not affected
+tsa:Not affected
+l1tf:Not affected
+spec_store_bypass:Mitigation: Speculative Store Bypass disabled via prctl
+tsx_async_abort:Not affected
+swapgs barriers and __user pointer sanitization
+gather_data_sampling:Not affected
+retbleed:Not affected
+spec_rstack_overflow:Not affected
+srbds:Not affected
+meltdown:Not affected
+
+$ perf bench syscall basic 2>&1 | tail -n 2
+       0.091300 usecs/op
+       10952902 ops/sec
+
+$ perf bench syscall getpgid 2>&1 | tail -n 2
+       0.091435 usecs/op
+       10936742 ops/sec
+
+### 10. 时钟中断：空闲 / 忙时每个核每秒多少次 LOC
+
+$ a=$(grep LOC /proc/interrupts); sleep 5; b=$(grep LOC /proc/interrupts); echo $a; echo $b
+LOC: 156573 170650 154696 535842 Local timer interrupts
+LOC: 156614 170701 154747 535908 Local timer interrupts
+
+$ a=$(grep LOC /proc/interrupts); sleep 5; b=$(grep LOC /proc/interrupts); echo $a; echo $b
+LOC: 156645 170727 154751 536915 Local timer interrupts
+LOC: 156695 170767 154786 541928 Local timer interrupts
+
+### 11. perf sched：谁在等 CPU、等了多久
+
+$ sudo perf sched record -o /tmp/sched.data -- sleep 3 2>&1 | tail -n 1
+[ perf record: Captured and wrote 1.873 MB /tmp/sched.data (16644 samples) ]
+
+$ sudo perf sched latency -i /tmp/sched.data --sort max 2>/dev/null | head -n 12
+
+ -------------------------------------------------------------------------------------------------------------------------------------------
+  Task                  |   Runtime ms  | Switches | Avg delay ms    | Max delay ms    | Max delay start           | Max delay end          |
+ -------------------------------------------------------------------------------------------------------------------------------------------
+  stress-ng:(6)         |  12015.701 ms |     2045 | avg:   2.941 ms | max:   6.069 ms | max start:   479.658456 s | max end:   479.664526 s
+  sleep:3815            |      1.342 ms |        2 | avg:   1.412 ms | max:   2.817 ms | max start:   479.550640 s | max end:   479.553457 s
+  kworker/u8:0-ev:11    |      0.542 ms |       22 | avg:   0.070 ms | max:   1.393 ms | max start:   480.963061 s | max end:   480.964454 s
+  perf:(2)              |      0.428 ms |        4 | avg:   0.256 ms | max:   1.002 ms | max start:   482.433448 s | max end:   482.434450 s
+  jbd2/nvme0n1p1-:138   |      0.096 ms |        3 | avg:   0.060 ms | max:   0.163 ms | max start:   480.960464 s | max end:   480.960628 s
+  in:imklog:502         |      0.043 ms |        1 | avg:   0.019 ms | max:   0.019 ms | max start:   479.605452 s | max end:   479.605471 s
+  multipathd:(2)        |      0.185 ms |        6 | avg:   0.011 ms | max:   0.015 ms | max start:   481.605440 s | max end:   481.605455 s
+  kworker/u8:2-ev:45    |      0.022 ms |        1 | avg:   0.013 ms | max:   0.013 ms | max start:   480.448466 s | max end:   480.448480 s

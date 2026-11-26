@@ -1,0 +1,174 @@
+
+### 1. 设备与队列参数
+
+$ lsblk -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE
+NAME           SIZE TYPE MOUNTPOINT                   FSTYPE
+loop0         28.4M loop /snap/amazon-ssm-agent/13349 squashfs
+loop1           74M loop /snap/core22/2987            squashfs
+loop2        116.6M loop /snap/lxd/41283              squashfs
+loop3         32.5M loop /snap/snapd/28332            squashfs
+nvme0n1         40G disk                              
+├─nvme0n1p1   39.9G part /                            ext4
+├─nvme0n1p14     4M part                              
+└─nvme0n1p15   106M part /boot/efi                    vfat
+
+$ D=/sys/block/nvme0n1/queue; for f in scheduler nr_requests read_ahead_kb rotational max_sectors_kb nomerges; do printf '%-16s %s\n' $f "$(cat $D/$f)"; done
+scheduler        [none] mq-deadline 
+nr_requests      63
+read_ahead_kb    128
+rotational       0
+max_sectors_kb   256
+nomerges         0
+
+$ findmnt -no OPTIONS /
+rw,relatime,discard,errors=remount-ro
+
+$ sudo nvme list 2>/dev/null || cat /sys/block/nvme0n1/device/model
+Amazon Elastic Block Store              
+
+### 2. 先认识这块盘：gp3 默认 3000 IOPS / 125 MB/s
+
+$ sudo fio --name=prep --filename=/home/ubuntu/fio.dat --size=4G --rw=write --bs=1M --direct=1 --ioengine=libaio --iodepth=16 2>&1 | grep -E 'bw='
+  WRITE: bw=129MiB/s (135MB/s), 129MiB/s-129MiB/s (135MB/s-135MB/s), io=4096MiB (4295MB), run=31765-31765msec
+
+### 2a. 4K 随机读，队列深度 1（看单次延迟）
+
+$ sudo fio --filename=/home/ubuntu/fio.dat --size=4G --ioengine=libaio --direct=1 --time_based --runtime=15 --group_reporting --name=rr1 --rw=randread --bs=4k --iodepth=1 2>&1 | grep -E 'IOPS=|clat \(usec\)|clat \(msec\)|lat \(usec\): min|99.00th|99.90th' | head -n 6
+  read: IOPS=1432, BW=5729KiB/s (5866kB/s)(83.9MiB/15001msec)
+    clat (usec): min=407, max=1767, avg=684.19, stdev=78.99
+     lat (usec): min=409, max=1778, avg=694.91, stdev=79.61
+     | 99.00th=[  947], 99.50th=[ 1037], 99.90th=[ 1319], 99.95th=[ 1385],
+
+### 2b. 4K 随机读，队列深度 32（看 IOPS 上限）
+
+$ sudo fio --filename=/home/ubuntu/fio.dat --size=4G --ioengine=libaio --direct=1 --time_based --runtime=15 --group_reporting --name=rr32 --rw=randread --bs=4k --iodepth=32 2>&1 | grep -E 'IOPS=|clat \(usec\)|clat \(msec\)|lat \(usec\): min|99.00th|99.90th' | head -n 6
+  read: IOPS=3197, BW=12.5MiB/s (13.1MB/s)(187MiB/15011msec)
+    clat (usec): min=434, max=20695, avg=9996.49, stdev=2511.27
+     lat (usec): min=436, max=20706, avg=10004.88, stdev=2512.94
+     | 99.00th=[11076], 99.50th=[11731], 99.90th=[12256], 99.95th=[14353],
+
+### 2c. 1M 顺序读（看带宽上限）
+
+$ sudo fio --filename=/home/ubuntu/fio.dat --size=4G --ioengine=libaio --direct=1 --time_based --runtime=15 --group_reporting --name=seq --rw=read --bs=1M --iodepth=16 2>&1 | grep -E 'bw=|IOPS='
+  read: IOPS=133, BW=133MiB/s (140MB/s)(2015MiB/15117msec)
+   READ: bw=133MiB/s (140MB/s), 133MiB/s-133MiB/s (140MB/s-140MB/s), io=2015MiB (2113MB), run=15117-15117msec
+
+### 3. I/O 调度器：none vs mq-deadline（深度 32 随机读）
+
+$ echo none | sudo tee /sys/block/nvme0n1/queue/scheduler >/dev/null; cat /sys/block/nvme0n1/queue/scheduler; sudo fio --filename=/home/ubuntu/fio.dat --size=4G --ioengine=libaio --direct=1 --time_based --runtime=15 --group_reporting --name=s --rw=randread --bs=4k --iodepth=32 2>&1 | grep -E 'IOPS=|clat \(usec\)|clat \(msec\)|lat \(usec\): min|99.00th|99.90th' | head -n 6
+[none] mq-deadline 
+  read: IOPS=3197, BW=12.5MiB/s (13.1MB/s)(187MiB/15011msec)
+    clat (usec): min=360, max=20546, avg=9996.42, stdev=2534.34
+     lat (usec): min=361, max=20558, avg=10005.18, stdev=2536.07
+     | 99.00th=[11207], 99.50th=[11600], 99.90th=[12387], 99.95th=[12911],
+
+$ echo mq-deadline | sudo tee /sys/block/nvme0n1/queue/scheduler >/dev/null; cat /sys/block/nvme0n1/queue/scheduler; sudo fio --filename=/home/ubuntu/fio.dat --size=4G --ioengine=libaio --direct=1 --time_based --runtime=15 --group_reporting --name=s --rw=randread --bs=4k --iodepth=32 2>&1 | grep -E 'IOPS=|clat \(usec\)|clat \(msec\)|lat \(usec\): min|99.00th|99.90th' | head -n 6
+none [mq-deadline] 
+  read: IOPS=3053, BW=11.9MiB/s (12.5MB/s)(179MiB/15011msec)
+    clat (usec): min=366, max=20677, avg=10467.32, stdev=1476.20
+     lat (usec): min=368, max=20691, avg=10477.15, stdev=1477.07
+     | 99.00th=[11338], 99.50th=[11731], 99.90th=[12911], 99.95th=[13304],
+
+$ echo none | sudo tee /sys/block/nvme0n1/queue/scheduler
+none
+
+### 3b. 混合负载：后台大块顺序写 + 前台小随机读，看读延迟
+
+$ cat /sys/block/nvme0n1/queue/scheduler; sudo fio --filename=/home/ubuntu/fio.dat --size=4G --ioengine=libaio --direct=1 --time_based --runtime=15 --group_reporting --name=fg --rw=randread --bs=4k --iodepth=1 --runtime=12 2>&1 | grep -E 'IOPS=|clat \(usec\)|clat \(msec\)|lat \(usec\): min|99.00th|99.90th' | head -n 6
+[none] mq-deadline 
+  read: IOPS=12, BW=50.6KiB/s (51.8kB/s)(608KiB/12019msec)
+    clat (usec): min=384, max=222003, avg=79053.59, stdev=32236.02
+     lat (usec): min=395, max=222014, avg=79065.93, stdev=32236.38
+     | 99.00th=[122160], 99.50th=[221250], 99.90th=[221250], 99.95th=[221250],
+
+$ cat /sys/block/nvme0n1/queue/scheduler; sudo fio --filename=/home/ubuntu/fio.dat --size=4G --ioengine=libaio --direct=1 --time_based --runtime=15 --group_reporting --name=fg --rw=randread --bs=4k --iodepth=1 --runtime=12 2>&1 | grep -E 'IOPS=|clat \(usec\)|clat \(msec\)|lat \(usec\): min|99.00th|99.90th' | head -n 6
+none [mq-deadline] 
+  read: IOPS=6, BW=24.8KiB/s (25.4kB/s)(300KiB/12100msec)
+    slat (usec): min=12, max=68538, avg=2899.75, stdev=10913.47
+    clat (msec): min=51, max=369, avg=158.42, stdev=82.99
+     | 99.00th=[  372], 99.50th=[  372], 99.90th=[  372], 99.95th=[  372],
+
+### 4. 预读 read_ahead_kb：缓冲顺序读（小块 4K 读）
+
+$ sudo blockdev --setra $(( 8 * 2 )) /dev/nvme0n1; cat /sys/block/nvme0n1/queue/read_ahead_kb; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; dd if=/home/ubuntu/fio.dat of=/dev/null bs=4k count=262144 2>&1 | tail -n 1
+8
+1073741824 bytes (1.1 GB, 1.0 GiB) copied, 47.3752 s, 22.7 MB/s
+
+$ sudo blockdev --setra $(( 128 * 2 )) /dev/nvme0n1; cat /sys/block/nvme0n1/queue/read_ahead_kb; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; dd if=/home/ubuntu/fio.dat of=/dev/null bs=4k count=262144 2>&1 | tail -n 1
+128
+1073741824 bytes (1.1 GB, 1.0 GiB) copied, 7.19 s, 149 MB/s
+
+$ sudo blockdev --setra $(( 4096 * 2 )) /dev/nvme0n1; cat /sys/block/nvme0n1/queue/read_ahead_kb; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; dd if=/home/ubuntu/fio.dat of=/dev/null bs=4k count=262144 2>&1 | tail -n 1
+4096
+1073741824 bytes (1.1 GB, 1.0 GiB) copied, 8.12975 s, 132 MB/s
+
+### 4b. 预读对随机读是浪费（缓冲 4K 随机读）
+
+$ sudo blockdev --setra $(( 8 * 2 )) /dev/nvme0n1; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; sudo fio --name=br --filename=/home/ubuntu/fio.dat --size=4G --rw=randread --bs=4k --ioengine=psync --direct=0 --time_based --runtime=10 2>&1 | grep -E 'IOPS='; grep -E 'nvme0n1 ' /proc/diskstats | awk '{print "sectors_read_total=" $6}'
+  read: IOPS=1523, BW=6095KiB/s (6242kB/s)(59.5MiB/10001msec)
+sectors_read_total=28439400
+
+$ sudo blockdev --setra $(( 4096 * 2 )) /dev/nvme0n1; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; sudo fio --name=br --filename=/home/ubuntu/fio.dat --size=4G --rw=randread --bs=4k --ioengine=psync --direct=0 --time_based --runtime=10 2>&1 | grep -E 'IOPS='; grep -E 'nvme0n1 ' /proc/diskstats | awk '{print "sectors_read_total=" $6}'
+  read: IOPS=1437, BW=5748KiB/s (5886kB/s)(56.1MiB/10001msec)
+sectors_read_total=28625152
+
+$ sudo blockdev --setra 256 /dev/nvme0n1; cat /sys/block/nvme0n1/queue/read_ahead_kb
+128
+
+### 5. fsync 的代价：每次写都 fsync vs 不 fsync
+
+$ sudo fio --name=nofsync --filename=/home/ubuntu/fs.dat --size=256M --rw=write --bs=4k --ioengine=psync --time_based --runtime=10 2>&1 | grep -E 'IOPS='
+  write: IOPS=34.6k, BW=135MiB/s (142MB/s)(1536MiB/11364msec); 0 zone resets
+
+$ sudo fio --name=fsync1 --filename=/home/ubuntu/fs.dat --size=256M --rw=write --bs=4k --ioengine=psync --fsync=1 --time_based --runtime=10 2>&1 | grep -E 'IOPS=|sync \(usec\)|sync percentiles' -A0 | head -n 3
+  write: IOPS=331, BW=1327KiB/s (1359kB/s)(13.0MiB/10004msec); 0 zone resets
+--
+    sync (usec): min=1172, max=4273, avg=2995.47, stdev=622.32
+
+$ sudo fio --name=fdatasync1 --filename=/home/ubuntu/fs.dat --size=256M --rw=write --bs=4k --ioengine=psync --fdatasync=1 --time_based --runtime=10 2>&1 | grep -E 'IOPS='
+  write: IOPS=974, BW=3900KiB/s (3993kB/s)(38.1MiB/10002msec); 0 zone resets
+
+### 6. cgroup io.max：给一个服务限速
+
+$ sudo systemd-run --quiet --wait --collect -p IOReadBandwidthMax='/dev/nvme0n1 20M' dd if=/home/ubuntu/fio.dat of=/dev/null bs=1M count=200 iflag=direct 2>&1 | tail -n 1
+
+$ sudo systemd-run --quiet --wait --collect -p IOReadIOPSMax='/dev/nvme0n1 500' fio --name=lim --filename=/home/ubuntu/fio.dat --size=4G --rw=randread --bs=4k --iodepth=32 --ioengine=libaio --direct=1 --runtime=8 --time_based 2>&1 | grep -E 'IOPS='
+[exit 1]
+
+### 6b. ionice（只有 BFQ/CFQ 调度器认这个）
+
+$ ionice -p $$; cat /sys/block/nvme0n1/queue/scheduler; ls /sys/block/nvme0n1/queue/iosched 2>&1 | head -n 3
+none: prio 0
+[none] mq-deadline 
+ls: cannot access '/sys/block/nvme0n1/queue/iosched': No such file or directory
+
+### 7. atime：每次读都写 inode？
+
+$ findmnt -no OPTIONS /; touch /home/ubuntu/at.txt; stat -c 'atime=%x' /home/ubuntu/at.txt; sleep 1; cat /home/ubuntu/at.txt; stat -c 'atime after read=%x' /home/ubuntu/at.txt; sleep 1; cat /home/ubuntu/at.txt; stat -c 'atime after 2nd read=%x' /home/ubuntu/at.txt
+rw,relatime,discard,errors=remount-ro
+atime=2026-11-26 11:25:07.278285752 +0000
+atime after read=2026-11-26 11:25:08.283288012 +0000
+atime after 2nd read=2026-11-26 11:25:08.283288012 +0000
+
+$ sudo mount -o remount,strictatime /; cat /home/ubuntu/at.txt; stat -c 'strictatime: %x' /home/ubuntu/at.txt; sleep 1; cat /home/ubuntu/at.txt; stat -c 'strictatime 2nd: %x' /home/ubuntu/at.txt
+strictatime: 2026-11-26 11:25:09.310290319 +0000
+strictatime 2nd: 2026-11-26 11:25:10.314292565 +0000
+
+$ sudo mount -o remount,noatime /; findmnt -no OPTIONS /; sleep 1; cat /home/ubuntu/at.txt; stat -c 'noatime: %x' /home/ubuntu/at.txt
+rw,noatime,discard,errors=remount-ro
+noatime: 2026-11-26 11:25:10.314292565 +0000
+
+$ sudo mount -o remount,relatime /; findmnt -no OPTIONS /; rm -f /home/ubuntu/at.txt
+rw,relatime,discard,errors=remount-ro
+
+### 8. 文件系统参数一览
+
+$ sudo tune2fs -l $(findmnt -no SOURCE /) | egrep 'Filesystem features|Journal|Block size|Reserved block count|Mount options'
+Filesystem features:      has_journal ext_attr resize_inode dir_index filetype needs_recovery extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
+Reserved block count:     0
+Block size:               4096
+Journal inode:            8
+Journal backup:           inode blocks
+
+$ cat /proc/fs/ext4/*/options | tr '\n' ' ' | head -c 400; echo
+rw bsddf nogrpid block_validity dioread_nolock discard delalloc nowarn_on_error journal_checksum barrier auto_da_alloc user_xattr acl noquota resuid=0 resgid=0 errors=remount-ro commit=5 min_batch_time=0 max_batch_time=15000 stripe=0 data=ordered inode_readahead_blks=32 init_itable=10 max_dir_size_kb=0 

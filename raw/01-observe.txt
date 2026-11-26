@@ -1,0 +1,341 @@
+
+### 1. 机器概况
+
+$ uptime
+ 11:04:05 up 2 min,  0 users,  load average: 0.16, 0.09, 0.03
+
+$ nproc; lscpu | egrep 'Model name|Socket|Core|Thread|NUMA|L1d|L2|L3'
+4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+Thread(s) per core:                      2
+Core(s) per socket:                      2
+Socket(s):                               1
+L1d cache:                               96 KiB (2 instances)
+L2 cache:                                4 MiB (2 instances)
+L3 cache:                                105 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0-3
+
+$ free -h
+               total        used        free      shared  buff/cache   available
+Mem:           7.6Gi       203Mi       6.2Gi       2.0Mi       1.2Gi       7.1Gi
+Swap:             0B          0B          0B
+
+$ cat /proc/loadavg
+0.16 0.09 0.03 1/205 3151
+
+### 2. 空闲基线：vmstat / mpstat
+
+$ vmstat 1 3
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 0  0      0 6545776  35452 1177584    0    0   980  1797  212  344  3  2 93  2  0
+ 0  0      0 6545776  35452 1177608    0    0     0     0   66   55  0  0 100  0  0
+ 0  0      0 6545776  35452 1177608    0    0     0     0   25   53  0  0 100  0  0
+
+$ mpstat -P ALL 1 1 | tail -n 6
+Average:     CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest  %gnice   %idle
+Average:     all    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+Average:       0    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+Average:       1    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+Average:       2    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+Average:       3    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00  100.00
+
+### 3. CPU 负载：6 个计算进程抢 4 个核
+
+$ uptime
+ 11:04:11 up 2 min,  0 users,  load average: 0.15, 0.08, 0.03
+
+$ vmstat 1 3
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 6  0      0 6526120  35460 1179784    0    0   938  1720  225  333  5  2 92  2  0
+ 6  0      0 6526120  35460 1179784    0    0     0     0 4023  725 100  0  0  0  0
+ 6  0      0 6526120  35460 1179784    0    0     0     0 4060  822 100  0  0  0  0
+
+$ mpstat -P ALL 1 1 | tail -n 6
+Average:     CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest  %gnice   %idle
+Average:     all  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+Average:       0  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+Average:       1  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+Average:       2  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+Average:       3  100.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00    0.00
+
+$ pidstat -u 1 1 | head -n 12
+Linux 6.8.0-1069-aws (ip-172-31-12-156) 	11/26/26 	_x86_64_	(4 CPU)
+
+11:04:14      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+11:04:15     1000      3158   68.32    0.00    0.00   31.68   68.32     3  stress-ng
+11:04:15     1000      3159   62.38    0.00    0.00   37.62   62.38     1  stress-ng
+11:04:15     1000      3160   66.34    0.00    0.00   34.65   66.34     0  stress-ng
+11:04:15     1000      3161   69.31    0.00    0.00   30.69   69.31     2  stress-ng
+11:04:15     1000      3162   65.35    0.00    0.00   34.65   65.35     0  stress-ng
+11:04:15     1000      3163   69.31    0.00    0.00   30.69   69.31     1  stress-ng
+
+Average:      UID       PID    %usr %system  %guest   %wait    %CPU   CPU  Command
+Average:     1000      3158   68.32    0.00    0.00   31.68   68.32     -  stress-ng
+
+$ cat /proc/pressure/cpu
+some avg10=19.63 avg60=4.13 avg300=0.98 total=4267477
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0
+
+$ sudo runqlat-bpfcc -m 5 1
+In file included from <built-in>:2:
+In file included from /virtual/include/bcc/bpf.h:12:
+In file included from include/linux/types.h:6:
+In file included from include/uapi/linux/types.h:14:
+In file included from include/uapi/linux/posix_types.h:5:
+In file included from include/linux/stddef.h:5:
+In file included from include/uapi/linux/stddef.h:5:
+In file included from include/linux/compiler_types.h:147:
+include/linux/compiler-clang.h:64:9: warning: '__HAVE_BUILTIN_BSWAP32__' macro redefined [-Wmacro-redefined]
+#define __HAVE_BUILTIN_BSWAP32__
+        ^
+<command line>:4:9: note: previous definition is here
+#define __HAVE_BUILTIN_BSWAP32__ 1
+        ^
+In file included from <built-in>:2:
+In file included from /virtual/include/bcc/bpf.h:12:
+In file included from include/linux/types.h:6:
+In file included from include/uapi/linux/types.h:14:
+In file included from include/uapi/linux/posix_types.h:5:
+In file included from include/linux/stddef.h:5:
+In file included from include/uapi/linux/stddef.h:5:
+In file included from include/linux/compiler_types.h:147:
+include/linux/compiler-clang.h:65:9: warning: '__HAVE_BUILTIN_BSWAP64__' macro redefined [-Wmacro-redefined]
+#define __HAVE_BUILTIN_BSWAP64__
+        ^
+<command line>:5:9: note: previous definition is here
+#define __HAVE_BUILTIN_BSWAP64__ 1
+        ^
+In file included from <built-in>:2:
+In file included from /virtual/include/bcc/bpf.h:12:
+In file included from include/linux/types.h:6:
+In file included from include/uapi/linux/types.h:14:
+In file included from include/uapi/linux/posix_types.h:5:
+In file included from include/linux/stddef.h:5:
+In file included from include/uapi/linux/stddef.h:5:
+In file included from include/linux/compiler_types.h:147:
+include/linux/compiler-clang.h:66:9: warning: '__HAVE_BUILTIN_BSWAP16__' macro redefined [-Wmacro-redefined]
+#define __HAVE_BUILTIN_BSWAP16__
+        ^
+<command line>:3:9: note: previous definition is here
+#define __HAVE_BUILTIN_BSWAP16__ 1
+        ^
+/virtual/main.c:54:15: error: no member named 'state' in 'struct task_struct'; did you mean 'stats'?
+    if (prev->state == TASK_RUNNING) {
+              ^~~~~
+              stats
+include/linux/sched.h:828:34: note: 'stats' declared here
+        struct sched_statistics         stats;
+                                        ^
+/virtual/main.c:54:21: error: invalid operands to binary expression ('struct sched_statistics' and 'int')
+    if (prev->state == TASK_RUNNING) {
+        ~~~~~~~~~~~ ^  ~~~~~~~~~~~~
+3 warnings and 2 errors generated.
+Traceback (most recent call last):
+  File "/usr/sbin/runqlat-bpfcc", line 251, in <module>
+    b = BPF(text=bpf_text)
+  File "/usr/lib/python3/dist-packages/bcc/__init__.py", line 364, in __init__
+    raise Exception("Failed to compile BPF module %s" % (src_file or "<text>"))
+Exception: Failed to compile BPF module <text>
+[exit 1]
+
+$ top -b -n 1 -o %CPU | head -n 15
+top - 11:04:18 up 2 min,  0 users,  load average: 1.13, 0.30, 0.10
+Tasks: 182 total,   7 running, 175 sleeping,   0 stopped,   0 zombie
+%Cpu(s): 98.5 us,  1.5 sy,  0.0 ni,  0.0 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st
+MiB Mem :   7780.0 total,   6254.5 free,    330.0 used,   1195.5 buff/cache
+MiB Swap:      0.0 total,      0.0 free,      0.0 used.   7179.2 avail Mem 
+
+    PID USER      PR  NI    VIRT    RES    SHR S  %CPU  %MEM     TIME+ COMMAND
+   3158 ubuntu    20   0  147224   6276   3676 R  80.0   0.1   0:06.58 stress-+
+   3161 ubuntu    20   0  147224   6276   3676 R  80.0   0.1   0:06.50 stress-+
+   3160 ubuntu    20   0  147224   6276   3676 R  73.3   0.1   0:06.65 stress-+
+   3163 ubuntu    20   0  147224   6276   3676 R  73.3   0.1   0:06.64 stress-+
+   3159 ubuntu    20   0  147224   6276   3676 R  53.3   0.1   0:06.26 stress-+
+   3162 ubuntu    20   0  147224   6276   3676 R  46.7   0.1   0:06.78 stress-+
+      1 root      20   0  167584  13120   8472 S   0.0   0.2   0:02.38 systemd
+      2 root      20   0       0      0      0 S   0.0   0.0   0:00.00 kthreadd
+
+### 4. 上下文切换风暴：管道来回传消息
+
+$ vmstat 1 3
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 6  0      0 6501144  37868 1186800    0    0   812  1470  341 2776 18  2 78  1  0
+ 7  0      0 6502676  37868 1186800    0    0     0     0 4024 807659 26 74  0  0  0
+ 7  0      0 6504396  37868 1186808    0    0     0     0 4006 805916 26 74  0  0  0
+
+$ pidstat -w 1 1 | sort -k5 -n -r | head -n 8
+Average:     1000      3181  30357.84  68315.69  stress-ng
+11:04:38     1000      3181  30357.84  68315.69  stress-ng
+Average:     1000      3182  30286.27  68209.80  stress-ng
+11:04:38     1000      3182  30286.27  68209.80  stress-ng
+Average:     1000      3183  30684.31  67853.92  stress-ng
+11:04:38     1000      3183  30684.31  67853.92  stress-ng
+Average:     1000      3180  30177.45  67725.49  stress-ng
+11:04:38     1000      3180  30177.45  67725.49  stress-ng
+
+### 5. 磁盘负载：fio 随机写
+
+$ iostat -xz 1 2 | tail -n 5
+
+Device            r/s     rkB/s   rrqm/s  %rrqm r_await rareq-sz     w/s     wkB/s   wrqm/s  %wrqm w_await wareq-sz     d/s     dkB/s   drqm/s  %drqm d_await dareq-sz     f/s f_await  aqu-sz  %util
+nvme0n1          0.00      0.00     0.00   0.00    0.00     0.00 3000.00  12000.00     0.00   0.00   10.62     4.00    0.00      0.00     0.00   0.00    0.00     0.00    0.00    0.00   31.87  93.90
+
+
+
+$ vmstat 1 3
+procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
+ r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
+ 0  0      0 6507540  38524 1189344    0    0   749  1436  393 13874 18  6 74  1  0
+ 0  2      0 6507288  38656 1189536    0    0     0 12788 3976 12361  0  1 99  0  0
+ 0  0      0 6506560  38752 1189744    0    0     0 12148 3995 12442  0  2 98  1  0
+
+$ cat /proc/pressure/io
+some avg10=0.03 avg60=0.71 avg300=0.82 total=4197354
+full avg10=0.00 avg60=0.61 avg300=0.76 total=3934040
+
+$ sudo biolatency-bpfcc -m 3 1
+In file included from <built-in>:2:
+In file included from /virtual/include/bcc/bpf.h:12:
+In file included from include/linux/types.h:6:
+In file included from include/uapi/linux/types.h:14:
+In file included from include/uapi/linux/posix_types.h:5:
+In file included from include/linux/stddef.h:5:
+In file included from include/uapi/linux/stddef.h:5:
+In file included from include/linux/compiler_types.h:147:
+include/linux/compiler-clang.h:64:9: warning: '__HAVE_BUILTIN_BSWAP32__' macro redefined [-Wmacro-redefined]
+#define __HAVE_BUILTIN_BSWAP32__
+        ^
+<command line>:4:9: note: previous definition is here
+#define __HAVE_BUILTIN_BSWAP32__ 1
+        ^
+In file included from <built-in>:2:
+In file included from /virtual/include/bcc/bpf.h:12:
+In file included from include/linux/types.h:6:
+In file included from include/uapi/linux/types.h:14:
+In file included from include/uapi/linux/posix_types.h:5:
+In file included from include/linux/stddef.h:5:
+In file included from include/uapi/linux/stddef.h:5:
+In file included from include/linux/compiler_types.h:147:
+include/linux/compiler-clang.h:65:9: warning: '__HAVE_BUILTIN_BSWAP64__' macro redefined [-Wmacro-redefined]
+#define __HAVE_BUILTIN_BSWAP64__
+        ^
+<command line>:5:9: note: previous definition is here
+#define __HAVE_BUILTIN_BSWAP64__ 1
+        ^
+In file included from <built-in>:2:
+In file included from /virtual/include/bcc/bpf.h:12:
+In file included from include/linux/types.h:6:
+In file included from include/uapi/linux/types.h:14:
+In file included from include/uapi/linux/posix_types.h:5:
+In file included from include/linux/stddef.h:5:
+In file included from include/uapi/linux/stddef.h:5:
+In file included from include/linux/compiler_types.h:147:
+include/linux/compiler-clang.h:66:9: warning: '__HAVE_BUILTIN_BSWAP16__' macro redefined [-Wmacro-redefined]
+#define __HAVE_BUILTIN_BSWAP16__
+        ^
+<command line>:3:9: note: previous definition is here
+#define __HAVE_BUILTIN_BSWAP16__ 1
+        ^
+3 warnings generated.
+cannot attach kprobe, Invalid argument
+Traceback (most recent call last):
+  File "/usr/sbin/biolatency-bpfcc", line 147, in <module>
+    b.attach_kprobe(event="blk_account_io_done",
+  File "/usr/lib/python3/dist-packages/bcc/__init__.py", line 683, in attach_kprobe
+    raise Exception("Failed to attach BPF program %s to kprobe %s" %
+Exception: Failed to attach BPF program b'trace_req_done' to kprobe b'blk_account_io_done'
+[exit 1]
+
+### 6. 内存压力：在 1.5G 限额的 cgroup 里申请 2G
+
+$ sudo systemd-run --quiet --wait --collect -p MemoryMax=1500M -p MemorySwapMax=0 stress-ng --vm 1 --vm-bytes 2G --timeout 8 -q; echo done
+done
+
+$ cat /proc/pressure/memory
+some avg10=0.00 avg60=0.00 avg300=0.00 total=355
+full avg10=0.00 avg60=0.00 avg300=0.00 total=199
+
+$ sudo dmesg | grep -i -m3 'killed process\|oom-kill'
+[  189.967445] stress-ng invoked oom-killer: gfp_mask=0xcc0(GFP_KERNEL), order=0, oom_score_adj=1000
+[  189.967595] oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=run-u41.service,mems_allowed=0,oom_memcg=/system.slice/run-u41.service,task_memcg=/system.slice/run-u41.service,task=stress-ng,pid=3243,uid=0
+[  189.967604] Memory cgroup out of memory: Killed process 3243 (stress-ng) total-vm:2244364kB, anon-rss:1528924kB, file-rss:768kB, shmem-rss:0kB, UID:0 pgtables:4188kB oom_score_adj:1000
+
+### 7. perf：计数器 + 采样热点
+
+$ sudo perf stat -e task-clock,context-switches,cpu-migrations,page-faults,cycles,instructions,branch-misses -- stress-ng --cpu 1 --cpu-method matrixprod --timeout 3 -q
+
+ Performance counter stats for 'stress-ng --cpu 1 --cpu-method matrixprod --timeout 3 -q':
+
+           3024.04 msec task-clock                       #    0.999 CPUs utilized             
+                12      context-switches                 #    3.968 /sec                      
+                 0      cpu-migrations                   #    0.000 /sec                      
+              1169      page-faults                      #  386.569 /sec                      
+       10850582761      cycles                           #    3.588 GHz                       
+       24774528233      instructions                     #    2.28  insn per cycle            
+            484172      branch-misses                                                         
+
+       3.025557353 seconds time elapsed
+
+       3.001747000 seconds user
+       0.023118000 seconds sys
+
+
+
+$ sudo perf stat -e cycles,instructions,LLC-load-misses,dTLB-load-misses -- stress-ng --vm 1 --vm-bytes 2G --vm-method rand-set --timeout 3 -q
+
+ Performance counter stats for 'stress-ng --vm 1 --vm-bytes 2G --vm-method rand-set --timeout 3 -q':
+
+       10956667468      cycles                                                                
+       38899669345      instructions                     #    3.55  insn per cycle            
+   <not supported>      LLC-load-misses                                                       
+             57882      dTLB-load-misses                                                      
+
+       3.041778708 seconds time elapsed
+
+       1.791183000 seconds user
+       1.249823000 seconds sys
+
+
+
+$ sudo perf record -F 999 -g -o /tmp/perf.data -- stress-ng --cpu 1 --cpu-method fft --timeout 3 -q 2>&1 | tail -n 2
+[ perf record: Woken up 1 times to write data ]
+[ perf record: Captured and wrote 0.208 MB /tmp/perf.data (3009 samples) ]
+
+$ sudo perf report -i /tmp/perf.data --stdio --no-children --sort comm,dso,symbol 2>/dev/null | grep -v '^#' | grep '%' | head -n 8
+    49.65%  stress-ng  libm.so.6             [.] sincosf32x                     -      -            
+               |--46.09%--0x1711e2839a351800
+               |           --3.64%--0
+                --0.57%--0
+    17.68%  stress-ng  libm.so.6             [.] cexpf32x                       -      -            
+                --3.17%--0
+     2.06%  stress-ng  libm.so.6             [.] __exp_finite@plt               -      -            
+     1.80%  stress-ng  stress-ng             [.] cexp@plt                       -      -            
+
+### 8. 网络计数：ss / nstat
+
+$ ss -s
+Total: 157
+TCP:   5 (estab 1, closed 0, orphaned 0, timewait 0)
+
+Transport Total     IP        IPv6
+RAW	  1         0         1        
+UDP	  4         3         1        
+TCP	  5         3         2        
+INET	  10        6         4        
+FRAG	  0         0         0        
+
+
+$ nstat -az | egrep 'TcpRetransSegs|TcpExtListenOverflows|TcpExtTCPTimeouts|UdpRcvbufErrors|UdpInErrors'
+TcpRetransSegs                  0                  0.0
+UdpInErrors                     0                  0.0
+UdpRcvbufErrors                 0                  0.0
+TcpExtListenOverflows           0                  0.0
+TcpExtTCPTimeouts               0                  0.0
+
+$ sar -n DEV 1 1 | egrep 'IFACE|enp39s0' | head -n 2
+11:05:12        IFACE   rxpck/s   txpck/s    rxkB/s    txkB/s   rxcmp/s   txcmp/s  rxmcst/s   %ifutil
+11:05:13      enp39s0      0.00      0.00      0.00      0.00      0.00      0.00      0.00      0.00

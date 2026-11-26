@@ -1,0 +1,209 @@
+
+### 1. tuned 是什么、有哪些预设
+
+[tr2]$ sudo systemctl enable --now tuned >/dev/null 2>&1; tuned-adm list | head -n 30
+Available profiles:
+- accelerator-performance     - Throughput performance based tuning with disabled higher latency STOP states
+- atomic-guest                - Optimize virtual guests based on the Atomic variant
+- atomic-host                 - Optimize bare metal systems running the Atomic variant
+- balanced                    - General non-specialized tuned profile
+- cpu-partitioning            - Optimize for CPU partitioning
+- default                     - Legacy default tuned profile
+- desktop                     - Optimize for the desktop use-case
+- desktop-powersave           - Optmize for the desktop use-case with power saving
+- enterprise-storage          - Legacy profile for RHEL6, for RHEL7, please use throughput-performance profile
+- hpc-compute                 - Optimize for HPC compute workloads
+- intel-sst                   - Configure for Intel Speed Select Base Frequency
+- laptop-ac-powersave         - Optimize for laptop with power savings
+- laptop-battery-powersave    - Optimize laptop profile with more aggressive power saving
+- latency-performance         - Optimize for deterministic performance at the cost of increased power consumption
+- mssql                       - Optimize for MS SQL Server
+- network-latency             - Optimize for deterministic performance at the cost of increased power consumption, focused on low latency network performance
+- network-throughput          - Optimize for streaming network throughput, generally only necessary on older CPUs or 40G+ networks
+- optimize-serial-console     - Optimize for serial console use.
+- oracle                      - Optimize for Oracle RDBMS
+- postgresql                  - Optimize for PostgreSQL server
+- powersave                   - Optimize for low power consumption
+- realtime                    - Optimize for realtime workloads
+- realtime-virtual-guest      - Optimize for realtime workloads running within a KVM guest
+- realtime-virtual-host       - Optimize for KVM guests running realtime workloads
+- sap-hana                    - Optimize for SAP HANA
+- sap-netweaver               - Optimize for SAP NetWeaver
+- server-powersave            - Optimize for server power savings
+- spectrumscale-ece           - Optimized for Spectrum Scale Erasure Code Edition Servers
+- spindown-disk               - Optimize for power saving by spinning-down rotational disks
+
+[tr2]$ tuned-adm recommend; tuned-adm active
+virtual-guest
+Current active profile: virtual-guest
+
+[tr2]$ cat /usr/lib/tuned/latency-performance/tuned.conf | grep -v '^#' | grep .
+[main]
+summary=Optimize for deterministic performance at the cost of increased power consumption
+[cpu]
+force_latency=cstate.id_no_zero:1|3
+governor=performance
+energy_perf_bias=performance
+min_perf_pct=100
+[sysctl]
+kernel.sched_min_granularity_ns=3000000
+kernel.sched_wakeup_granularity_ns=4000000
+vm.dirty_ratio=10
+vm.dirty_background_ratio=3
+vm.swappiness=10
+kernel.sched_migration_cost_ns=5000000
+
+[tr2]$ cat /usr/lib/tuned/network-latency/tuned.conf | grep -v '^#' | grep .
+[main]
+summary=Optimize for deterministic performance at the cost of increased power consumption, focused on low latency network performance
+include=latency-performance
+[vm]
+transparent_hugepages=never
+[sysctl]
+net.core.busy_read=50
+net.core.busy_poll=50
+net.ipv4.tcp_fastopen=3
+kernel.numa_balancing=0
+[bootloader]
+cmdline_network_latency=skew_tick=1
+
+[tr2]$ cat /usr/lib/tuned/throughput-performance/tuned.conf | grep -v '^#' | grep . | head -n 40
+[main]
+summary=Broadly applicable tuning that provides excellent performance across a variety of common server workloads
+[variables]
+thunderx_cpuinfo_regex=CPU part\s+:\s+(0x0?516)|(0x0?af)|(0x0?a[0-3])|(0x0?b8)\b
+amd_cpuinfo_regex=model name\s+:.*\bAMD\b
+[cpu]
+governor=performance
+energy_perf_bias=performance
+min_perf_pct=100
+[vm.thunderx]
+type=vm
+uname_regex=aarch64
+cpuinfo_regex=${thunderx_cpuinfo_regex}
+transparent_hugepages=never
+[disk]
+readahead=>4096
+[sysctl]
+kernel.sched_min_granularity_ns = 10000000
+kernel.sched_wakeup_granularity_ns = 15000000
+vm.dirty_ratio = 40
+vm.dirty_background_ratio = 10
+vm.swappiness=10
+[sysctl.thunderx]
+type=sysctl
+uname_regex=aarch64
+cpuinfo_regex=${thunderx_cpuinfo_regex}
+kernel.numa_balancing=0
+[sysctl.amd]
+type=sysctl
+uname_regex=x86_64
+cpuinfo_regex=${amd_cpuinfo_regex}
+kernel.sched_migration_cost_ns=5000000
+
+### 2. 每个预设实际改了什么（和关掉 tuned 时对比）
+
+[tr2]$ sudo tuned-adm profile throughput-performance && sleep 3 && tuned-adm active && sudo tuned-adm verify 2>&1 | tail -n 1
+Current active profile: throughput-performance
+See tuned log file ('/var/log/tuned/tuned.log') for details.
+
+[tr2]$ sudo bash -c '{ sysctl -a 2>/dev/null; echo thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled); echo thp_defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag); echo sched_min_gran=$(cat /sys/kernel/debug/sched/min_granularity_ns 2>/dev/null); } | grep -vE 'random|inode-state|dentry-state|file-nr|ns_last_pid|stat_interval|perf_event_max|nf_conntrack_count|sched_domain|fs.quota|kernel.random|vm.stat|sleep|tainted|hung_task' | sort' > /tmp/throughput-performance.txt; diff /tmp/base.txt /tmp/throughput-performance.txt | grep '^>' | sed 's/^> //'
+bash: line 1: inode-state: command not found
+bash: line 1: dentry-state: command not found
+bash: line 1: perf_event_max: command not found
+bash: line 1: nf_conntrack_count: command not found
+bash: line 1: sched_domain: command not found
+bash: line 1: file-nr: command not found
+bash: line 1: fs.quota: command not found
+bash: line 1: ns_last_pid: command not found
+bash: line 1: stat_interval: command not found
+bash: line 1: kernel.random: command not found
+bash: line 1: vm.stat: command not found
+bash: line 1: tainted: command not found
+bash: line 1: hung_task | sort: command not found
+sleep: missing operand
+Try 'sleep --help' for more information.
+
+[tr2]$ a=$(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage); sleep 5; echo C6_entries_in_5s=$(( $(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage) - a ))
+C6_entries_in_5s=1381
+
+[tr2]$ sudo tuned-adm profile latency-performance && sleep 3 && tuned-adm active && sudo tuned-adm verify 2>&1 | tail -n 1
+Current active profile: latency-performance
+See tuned log file ('/var/log/tuned/tuned.log') for details.
+
+[tr2]$ sudo bash -c '{ sysctl -a 2>/dev/null; echo thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled); echo thp_defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag); echo sched_min_gran=$(cat /sys/kernel/debug/sched/min_granularity_ns 2>/dev/null); } | grep -vE 'random|inode-state|dentry-state|file-nr|ns_last_pid|stat_interval|perf_event_max|nf_conntrack_count|sched_domain|fs.quota|kernel.random|vm.stat|sleep|tainted|hung_task' | sort' > /tmp/latency-performance.txt; diff /tmp/base.txt /tmp/latency-performance.txt | grep '^>' | sed 's/^> //'
+bash: line 1: inode-state: command not found
+bash: line 1: dentry-state: command not found
+bash: line 1: perf_event_max: command not found
+bash: line 1: nf_conntrack_count: command not found
+bash: line 1: file-nr: command not found
+bash: line 1: sched_domain: command not found
+bash: line 1: ns_last_pid: command not found
+bash: line 1: stat_interval: command not found
+bash: line 1: fs.quota: command not found
+bash: line 1: kernel.random: command not found
+bash: line 1: tainted: command not found
+bash: line 1: vm.stat: command not found
+bash: line 1: hung_task | sort: command not found
+sleep: missing operand
+Try 'sleep --help' for more information.
+
+[tr2]$ a=$(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage); sleep 5; echo C6_entries_in_5s=$(( $(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage) - a ))
+C6_entries_in_5s=0
+
+[tr2]$ sudo tuned-adm profile network-latency && sleep 3 && tuned-adm active && sudo tuned-adm verify 2>&1 | tail -n 1
+Current active profile: network-latency
+See tuned log file ('/var/log/tuned/tuned.log') for details.
+
+[tr2]$ sudo bash -c '{ sysctl -a 2>/dev/null; echo thp=$(cat /sys/kernel/mm/transparent_hugepage/enabled); echo thp_defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag); echo sched_min_gran=$(cat /sys/kernel/debug/sched/min_granularity_ns 2>/dev/null); } | grep -vE 'random|inode-state|dentry-state|file-nr|ns_last_pid|stat_interval|perf_event_max|nf_conntrack_count|sched_domain|fs.quota|kernel.random|vm.stat|sleep|tainted|hung_task' | sort' > /tmp/network-latency.txt; diff /tmp/base.txt /tmp/network-latency.txt | grep '^>' | sed 's/^> //'
+bash: line 1: inode-state: command not found
+bash: line 1: dentry-state: command not found
+bash: line 1: file-nr: command not found
+bash: line 1: perf_event_max: command not found
+bash: line 1: stat_interval: command not found
+bash: line 1: ns_last_pid: command not found
+bash: line 1: sched_domain: command not found
+bash: line 1: nf_conntrack_count: command not found
+bash: line 1: fs.quota: command not found
+bash: line 1: kernel.random: command not found
+bash: line 1: tainted: command not found
+bash: line 1: vm.stat: command not found
+bash: line 1: hung_task | sort: command not found
+sleep: missing operand
+Try 'sleep --help' for more information.
+
+[tr2]$ a=$(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage); sleep 5; echo C6_entries_in_5s=$(( $(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage) - a ))
+C6_entries_in_5s=0
+
+### 3. network-latency 预设对网络延迟的影响（两端都开 vs 都关）
+
+[tr2]$ tuned-adm active; sockperf ping-pong -i 172.31.10.43 -p 11111 -t 15 -m 64 2>&1 | egrep 'avg-latency|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+No current active profile.
+sockperf: [2;35m====> avg-latency=77.819 (std-dev=90.017)[0m
+sockperf: ---> <MAX> observation =  471.111
+sockperf: ---> percentile 99.900 =  353.502
+sockperf: ---> percentile 99.000 =  312.905
+sockperf: ---> percentile 50.000 =   25.752
+
+[ex1]$ tuned-adm active
+Current active profile: network-latency
+
+[tr2]$ tuned-adm active; sockperf ping-pong -i 172.31.10.43 -p 11111 -t 15 -m 64 2>&1 | egrep 'avg-latency|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+Current active profile: network-latency
+sockperf: [2;35m====> avg-latency=17.385 (std-dev=7.313)[0m
+sockperf: ---> <MAX> observation = 4354.271
+sockperf: ---> percentile 99.900 =   24.631
+sockperf: ---> percentile 99.000 =   20.704
+sockperf: ---> percentile 50.000 =   17.197
+
+### 4. 还原：关掉 tuned
+
+[tr2]$ sudo tuned-adm off; sudo systemctl disable --now tuned 2>/dev/null; systemctl is-active tuned; cat /sys/kernel/mm/transparent_hugepage/enabled; sysctl net.core.busy_read
+inactive
+always [madvise] never
+net.core.busy_read = 0
+
+[ex1]$ sudo tuned-adm off; sudo systemctl disable --now tuned 2>/dev/null; systemctl is-active tuned; cat /sys/kernel/mm/transparent_hugepage/enabled; sysctl net.core.busy_read
+inactive
+always [madvise] never
+net.core.busy_read = 0

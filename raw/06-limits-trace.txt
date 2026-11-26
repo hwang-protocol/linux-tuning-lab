@@ -1,0 +1,197 @@
+
+### 1. 文件描述符：三层限制
+
+$ ulimit -Sn; ulimit -Hn; sysctl fs.nr_open fs.file-max fs.file-nr
+1024
+1048576
+fs.nr_open = 1048576
+fs.file-max = 9223372036854775807
+fs.file-nr = 960	0	9223372036854775807
+
+$ python3 -c "
+import os
+fds=[]
+try:
+    while True: fds.append(os.open('/dev/null',os.O_RDONLY))
+except OSError as e: print('opened',len(fds),'then:',e)"
+opened 1021 then: [Errno 24] Too many open files: '/dev/null'
+
+$ ulimit -n 65536 2>&1 || echo 'soft limit cannot exceed hard limit without root'; ulimit -Hn
+65536
+
+$ sudo bash -c 'ulimit -n 200000; python3 -c "
+import os
+fds=[]
+try:
+    while True: fds.append(os.open('/dev/null',os.O_RDONLY))
+except OSError as e: print('opened',len(fds),'then:',e)"'
+  File "<string>", line 5
+    while True: fds.append(os.open(/dev/null,os.O_RDONLY))
+                                   ^
+SyntaxError: invalid syntax
+[exit 1]
+
+$ grep 'open files' /proc/$(pgrep -xo sshd)/limits /proc/1/limits
+/proc/664/limits:Max open files            1024                 524288               files     
+/proc/1/limits:Max open files            1048576              1048576              files     
+
+$ sudo systemd-run -P --quiet -p LimitNOFILE=200000 bash -c 'ulimit -n'
+200000
+
+$ grep -v '^#' /etc/security/limits.conf | grep . || echo '(limits.conf empty)'; ls /etc/security/limits.d/
+(limits.conf empty)
+
+### 2. 其他内核表上限
+
+$ sysctl kernel.pid_max kernel.threads-max vm.max_map_count fs.inotify.max_user_watches fs.inotify.max_user_instances net.core.somaxconn
+kernel.pid_max = 4194304
+kernel.threads-max = 61899
+vm.max_map_count = 65530
+fs.inotify.max_user_watches = 60531
+fs.inotify.max_user_instances = 128
+net.core.somaxconn = 4096
+
+$ ulimit -u; ulimit -l; ulimit -s
+30949
+995844
+8192
+
+### 3. 用 systemd 一次性把一个延迟敏感服务配好
+
+$ cat /etc/systemd/system/lt-demo.service
+[Unit]
+Description=Latency-sensitive demo service
+
+[Service]
+ExecStart=/usr/bin/stress-ng --cpu 1 --cpu-load 10 --timeout 60 -q
+CPUAffinity=3
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=50
+Nice=-5
+IOSchedulingClass=realtime
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+MemoryMax=512M
+OOMScoreAdjust=-900
+
+$ sudo systemctl daemon-reload && sudo systemctl start lt-demo && sleep 2 && systemctl is-active lt-demo
+active
+
+$ P=$(systemctl show -p MainPID --value lt-demo); ps -o pid,cls,rtprio,ni,psr,comm -p $P; taskset -cp $P; chrt -p $P; grep -E 'open files|locked memory' /proc/$P/limits; cat /proc/$P/oom_score_adj
+    PID CLS RTPRIO  NI PSR COMMAND
+  16346  FF     50   -   3 stress-ng
+pid 16346's current affinity list: 3
+pid 16346's current scheduling policy: SCHED_FIFO
+pid 16346's current scheduling priority: 50
+Max open files            1048576              1048576              files     
+Max locked memory         unlimited            unlimited            bytes     
+-1000
+
+$ cat /sys/fs/cgroup/system.slice/lt-demo.service/memory.max
+536870912
+
+$ sudo systemctl stop lt-demo; sudo rm /etc/systemd/system/lt-demo.service; sudo systemctl daemon-reload; echo removed
+removed
+
+### 4. strace 的代价：ptrace 会让每个系统调用变慢
+
+$ dd if=/dev/zero of=/dev/null bs=512 count=500000 2>&1 | tail -n 1
+256000000 bytes (256 MB, 244 MiB) copied, 0.142497 s, 1.8 GB/s
+
+$ strace -c -o /tmp/st.txt dd if=/dev/zero of=/dev/null bs=512 count=500000 2>&1 | tail -n 1; head -n 8 /tmp/st.txt
+256000000 bytes (256 MB, 244 MiB) copied, 12.6659 s, 20.2 MB/s
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 50.62    0.913411           1    500003           read
+ 49.36    0.890671           1    500003           write
+  0.01    0.000124           3        38        18 openat
+  0.00    0.000088           4        22           mmap
+  0.00    0.000056           2        23           close
+  0.00    0.000032           1        18           newfstatat
+
+$ sudo perf trace -s -o /tmp/pt.txt dd if=/dev/zero of=/dev/null bs=512 count=500000 2>&1 | tail -n 1; grep -A6 'syscall ' /tmp/pt.txt | head -n 7
+256000000 bytes (256 MB, 244 MiB) copied, 2.37355 s, 108 MB/s
+   syscall            calls  errors  total       min       avg       max       stddev
+                                     (msec)    (msec)    (msec)    (msec)        (%)
+   --------------- --------  ------ -------- --------- --------- ---------     ------
+   read              496948      0   606.196     0.001     0.001     0.199      0.07%
+   write             496094      0   585.925     0.001     0.001     0.049      0.06%
+   openat                38     18     0.091     0.001     0.002     0.013     13.00%
+   mmap                  22      0     0.071     0.002     0.003     0.005      5.92%
+
+$ sudo perf stat -e 'syscalls:sys_enter_*' -- dd if=/dev/zero of=/dev/null bs=512 count=500000 2>&1 | sort -k1 -n -r | head -n 6
+256000000 bytes (256 MB, 244 MiB) copied, 0.184469 s, 1.4 GB/s
+            500003      syscalls:sys_enter_write                                              
+            500003      syscalls:sys_enter_read                                               
+500000+0 records out
+500000+0 records in
+                38      syscalls:sys_enter_openat                                             
+
+### 5. ftrace（trace-cmd）：看内核里到底走了哪些函数
+
+$ sudo trace-cmd record -q -p function_graph -g do_sys_openat2 --max-graph-depth 3 -F cat /etc/hostname >/dev/null 2>&1; sudo trace-cmd report 2>/dev/null | grep -v '^CPU\|^cpus=' | head -n 25
+             cat-16426 [000]  3097.161235: funcgraph_entry:        0.736 us   |  mutex_unlock();
+             cat-16426 [000]  3097.162055: funcgraph_entry:                   |  do_sys_openat2() {
+             cat-16426 [000]  3097.162055: funcgraph_entry:                   |    getname() {
+             cat-16426 [000]  3097.162055: funcgraph_entry:        1.043 us   |      getname_flags.part.0();
+             cat-16426 [000]  3097.162057: funcgraph_exit:         1.407 us   |    }
+             cat-16426 [000]  3097.162057: funcgraph_entry:                   |    get_unused_fd_flags() {
+             cat-16426 [000]  3097.162057: funcgraph_entry:        0.350 us   |      alloc_fd();
+             cat-16426 [000]  3097.162057: funcgraph_exit:         0.593 us   |    }
+             cat-16426 [000]  3097.162058: funcgraph_entry:                   |    do_filp_open() {
+             cat-16426 [000]  3097.162058: funcgraph_entry:        6.783 us   |      path_openat();
+             cat-16426 [000]  3097.162065: funcgraph_exit:         7.058 us   |    }
+             cat-16426 [000]  3097.162065: funcgraph_entry:        0.138 us   |    fd_install();
+             cat-16426 [000]  3097.162065: funcgraph_entry:                   |    putname() {
+             cat-16426 [000]  3097.162065: funcgraph_entry:        0.152 us   |      kmem_cache_free();
+             cat-16426 [000]  3097.162065: funcgraph_exit:         0.485 us   |    }
+             cat-16426 [000]  3097.162066: funcgraph_exit:       + 10.578 us  |  }
+             cat-16426 [000]  3097.162087: funcgraph_entry:                   |  do_sys_openat2() {
+             cat-16426 [000]  3097.162087: funcgraph_entry:                   |    getname() {
+             cat-16426 [000]  3097.162087: funcgraph_entry:        0.972 us   |      getname_flags.part.0();
+             cat-16426 [000]  3097.162088: funcgraph_exit:         1.238 us   |    }
+             cat-16426 [000]  3097.162089: funcgraph_entry:                   |    get_unused_fd_flags() {
+             cat-16426 [000]  3097.162089: funcgraph_entry:        0.268 us   |      alloc_fd();
+             cat-16426 [000]  3097.162089: funcgraph_exit:         0.514 us   |    }
+             cat-16426 [000]  3097.162089: funcgraph_entry:                   |    do_filp_open() {
+             cat-16426 [000]  3097.162089: funcgraph_entry:        8.132 us   |      path_openat();
+
+### 5b. 事件追踪：调度切换
+
+$ sudo trace-cmd record -q -e sched:sched_switch -M 8 sleep 1 >/dev/null 2>&1; sudo trace-cmd report 2>/dev/null | grep sched_switch | head -n 6
+       stress-ng-16434 [003]  3100.518736: sched_switch:         stress-ng:16434 [120] R ==> stress-ng:16433 [120]
+       stress-ng-16433 [003]  3100.521734: sched_switch:         stress-ng:16433 [120] R ==> stress-ng:16434 [120]
+       stress-ng-16434 [003]  3100.524735: sched_switch:         stress-ng:16434 [120] R ==> kworker/3:0:15893 [120]
+     kworker/3:0-15893 [003]  3100.524739: sched_switch:         kworker/3:0:15893 [120] W ==> stress-ng:16433 [120]
+       stress-ng-16433 [003]  3100.527732: sched_switch:         stress-ng:16433 [120] R ==> stress-ng:16434 [120]
+       stress-ng-16434 [003]  3100.530732: sched_switch:         stress-ng:16434 [120] R ==> stress-ng:16433 [120]
+
+$ sudo rm -f trace.dat*; ls /sys/kernel/tracing/available_tracers >/dev/null && cat /sys/kernel/tracing/available_tracers
+ls: cannot access '/sys/kernel/tracing/available_tracers': Permission denied
+[exit 2]
+
+### 6. perf 进阶：缓存未命中最多的函数、off-CPU 的原因
+
+$ sudo perf record -e dTLB-load-misses -c 10000 -o /tmp/tlb.data ~/lt/tlb 1024 0 2>&1 | grep mode=; sudo perf report -i /tmp/tlb.data --stdio --sort symbol 2>/dev/null | grep '%' | head -n 4
+mode=0 size=1024MB touch=0.386s random_50M=0.777s (15.5 ns/access) sum=7957419012188237952
+    99.44%  [.] main                   -      -            
+     0.52%  [.] 0x00000000001a713a     -      -            
+     0.02%  [k] cpuacct_account_field  -      -            
+     0.02%  [k] update_cfs_group       -      -            
+
+$ sudo perf record -e sched:sched_switch -g -o /tmp/off.data -- dd if=/dev/urandom of=/home/ubuntu/o.bin bs=1M count=200 oflag=direct 2>&1 | tail -n 1; sudo perf report -i /tmp/off.data --stdio --no-children --sort comm,symbol 2>/dev/null | grep -v '^#' | grep . | head -n 14; rm -f /home/ubuntu/o.bin
+[ perf record: Captured and wrote 0.062 MB /tmp/off.data (201 samples) ]
+   100.00%  dd       [k] __schedule  -      -            
+            |
+            ---__schedule
+               schedule
+               |          
+               |--99.50%--schedule_timeout
+               |          io_schedule_timeout
+               |          blk_io_schedule
+               |          __iomap_dio_rw
+               |          iomap_dio_rw
+               |          ext4_dio_write_iter
+               |          ext4_file_write_iter
+               |          vfs_write
+               |          ksys_write

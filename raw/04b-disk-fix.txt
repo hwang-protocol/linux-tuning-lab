@@ -1,0 +1,27 @@
+
+### 4b'. 预读对随机读：读了多少数据 vs 实际用了多少
+
+$ sudo blockdev --setra $(( 8 * 2 )) /dev/nvme0n1; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; s0=$(awk '$3=="nvme0n1"{print $6}' /proc/diskstats); sudo fio --name=br --filename=/home/ubuntu/fio.dat --size=4G --rw=randread --bs=4k --ioengine=psync --direct=0 --time_based --runtime=10 2>&1 | grep -E 'IOPS='; s1=$(awk '$3=="nvme0n1"{print $6}' /proc/diskstats); echo read_ahead_kb=8 disk_read_MB=$(( (s1-s0)/2048 ))
+  read: IOPS=1435, BW=5742KiB/s (5880kB/s)(56.1MiB/10001msec)
+read_ahead_kb=8 disk_read_MB=66
+
+$ sudo blockdev --setra $(( 4096 * 2 )) /dev/nvme0n1; sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; s0=$(awk '$3=="nvme0n1"{print $6}' /proc/diskstats); sudo fio --name=br --filename=/home/ubuntu/fio.dat --size=4G --rw=randread --bs=4k --ioengine=psync --direct=0 --time_based --runtime=10 2>&1 | grep -E 'IOPS='; s1=$(awk '$3=="nvme0n1"{print $6}' /proc/diskstats); echo read_ahead_kb=4096 disk_read_MB=$(( (s1-s0)/2048 ))
+  read: IOPS=1444, BW=5778KiB/s (5916kB/s)(56.4MiB/10001msec)
+read_ahead_kb=4096 disk_read_MB=87
+
+$ sudo blockdev --setra 256 /dev/nvme0n1; cat /sys/block/nvme0n1/queue/read_ahead_kb
+128
+
+### 6'. cgroup io.max 限速（systemd-run -P 把输出带回来）
+
+$ sudo dd if=/home/ubuntu/fio.dat of=/dev/null bs=1M count=200 iflag=direct 2>&1 | tail -n 1
+209715200 bytes (210 MB, 200 MiB) copied, 0.603838 s, 347 MB/s
+
+$ sudo systemd-run -P --quiet -p IOReadBandwidthMax='/dev/nvme0n1 20M' dd if=/home/ubuntu/fio.dat of=/dev/null bs=1M count=200 iflag=direct 2>&1 | tail -n 1
+209715200 bytes (210 MB, 200 MiB) copied, 10.4284 s, 20.1 MB/s
+
+$ sudo systemd-run -P --quiet -p IOReadIOPSMax='/dev/nvme0n1 500' fio --name=lim --filename=/home/ubuntu/fio.dat --size=4G --rw=randread --bs=4k --iodepth=32 --ioengine=libaio --direct=1 --runtime=8 --time_based 2>&1 | grep -E 'IOPS='
+  read: IOPS=503, BW=2013KiB/s (2061kB/s)(15.8MiB/8013msec)
+
+$ sudo systemd-run --unit=lt-io -p IOReadBandwidthMax='/dev/nvme0n1 20M' sleep 30 >/dev/null 2>&1; cat /sys/fs/cgroup/system.slice/lt-io.service/io.max; sudo systemctl stop lt-io
+259:0 rbps=20000000 wbps=max riops=max wiops=max

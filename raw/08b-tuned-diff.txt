@@ -1,0 +1,39 @@
+
+### 预设 throughput-performance
+
+$ tuned-adm active; diff /tmp/base.txt /tmp/throughput-performance.txt | grep '^>' | sed 's/^> /  /'
+Current active profile: throughput-performance
+  vm.dirty_ratio = 40
+  vm.swappiness = 10
+
+$ sudo grep -E 'cpu_dma_latency|force_latency|setting governor|cstate' /var/log/tuned/tuned.log | tail -n 2 | cut -c 21-
+
+### 预设 latency-performance
+
+$ tuned-adm active; diff /tmp/base.txt /tmp/latency-performance.txt | grep '^>' | sed 's/^> /  /'
+Current active profile: latency-performance
+  vm.dirty_background_ratio = 3
+  vm.dirty_ratio = 10
+  vm.swappiness = 10
+
+$ sudo grep -E 'cpu_dma_latency|force_latency|setting governor|cstate' /var/log/tuned/tuned.log | tail -n 2 | cut -c 21-
+
+### 预设 network-latency
+
+$ tuned-adm active; diff /tmp/base.txt /tmp/network-latency.txt | grep '^>' | sed 's/^> /  /'
+Current active profile: network-latency
+  net.core.busy_poll = 50
+  net.core.busy_read = 50
+  net.ipv4.tcp_fastopen = 3
+  thp.enabled = always madvise [never]
+  vm.dirty_background_ratio = 3
+  vm.dirty_ratio = 10
+  vm.min_free_kbytes = 11218
+  vm.swappiness = 10
+
+$ sudo grep -E 'cpu_dma_latency|force_latency|setting governor|cstate' /var/log/tuned/tuned.log | tail -n 2 | cut -c 21-
+
+### 关掉 tuned 后所有值都恢复
+
+$ diff /tmp/base.txt /tmp/after.txt && echo 'identical to baseline'
+identical to baseline

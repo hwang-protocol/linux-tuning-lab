@@ -1,0 +1,42 @@
+
+### 2a'. 间隔 5ms（CPU 有时间进入 C6），允许深睡
+
+$ c0=$(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage); sudo cyclictest -m -q -i 5000 -D 20 -t1 -a3 -p90 --laptop 2>&1 | grep T:; echo C6_entries=$(( $(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage) - c0 ))
+T: 0 ( 3997) P:90 I:5000 C:   4000 Min:      5 Act:   13 Avg:   29 Max:     184
+C6_entries=9246
+
+### 2b'. 间隔 5ms，禁止深睡（/dev/cpu_dma_latency=0）
+
+$ c0=$(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage); sudo cyclictest -m -q -i 5000 -D 20 -t1 -a3 -p90 2>&1 | grep T:; echo C6_entries=$(( $(cat /sys/devices/system/cpu/cpu3/cpuidle/state3/usage) - c0 ))
+T: 0 ( 4004) P:90 I:5000 C:   4000 Min:      3 Act:    4 Avg:    3 Max:       7
+C6_entries=6
+
+### 2c'. 间隔 5ms，只关 C6
+
+$ echo 1 | sudo tee /sys/devices/system/cpu/cpu3/cpuidle/state3/disable >/dev/null; sudo cyclictest -m -q -i 5000 -D 20 -t1 -a3 -p90 --laptop 2>&1 | grep T:; echo 0 | sudo tee /sys/devices/system/cpu/cpu3/cpuidle/state3/disable >/dev/null
+T: 0 ( 4013) P:90 I:5000 C:   4000 Min:      3 Act:    4 Avg:    5 Max:      10
+
+### 3'. 空闲 + SCHED_OTHER
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other -p0 2>&1 | grep T:
+T: 0 ( 4021) P: 2 I:200 C:  75000 Min:      3 Act:    4 Avg:    3 Max:      26
+
+### 3a'. 满载 + SCHED_OTHER
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other -p0 2>&1 | grep T:
+T: 0 ( 4036) P: 2 I:200 C:  75000 Min:      3 Act:    5 Avg:    4 Max:     122
+
+### 3b'. 满载 + SCHED_FIFO 90
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 -p90 2>&1 | grep T:
+T: 0 ( 4041) P:90 I:200 C:  75000 Min:      4 Act:    4 Avg:    4 Max:      33
+
+### 3c'. 噪声绑在 0/2，SCHED_OTHER 独占核 3
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other -p0 2>&1 | grep T:
+T: 0 ( 4058) P: 2 I:200 C:  75000 Min:      3 Act:    3 Avg:    3 Max:      15
+
+### 3d'. 噪声在 0/1/2（cpu1 是 cpu3 的超线程兄弟），SCHED_OTHER 在核 3
+
+$ sudo cyclictest -m -q -i 200 -D 15 -t1 -a3 --policy=other -p0 2>&1 | grep T:
+T: 0 ( 4073) P: 2 I:200 C:  75000 Min:      3 Act:    4 Avg:    4 Max:     156

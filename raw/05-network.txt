@@ -1,0 +1,434 @@
+
+### 0. 两端准备：服务端起 iperf3 / sockperf
+
+[ex1]$ ss -lntup | egrep 'iperf3|sockperf'
+udp   UNCONN 0      0              172.31.10.43:11111      0.0.0.0:*    users:(("sockperf",pid=9954,fd=3))
+tcp   LISTEN 0      10             172.31.10.43:11112      0.0.0.0:*    users:(("sockperf",pid=9956,fd=3))
+tcp   LISTEN 0      4096                      *:5201             *:*    users:(("iperf3",pid=9952,fd=3))  
+
+### 1. 网卡现状
+
+[tr2]$ ethtool -i enp39s0 | head -n 3; ip -br link show enp39s0; ip -br addr show enp39s0
+driver: ena
+version: 6.8.0-1069-aws
+firmware-version: 
+enp39s0          UP             0a:ff:f4:5f:2b:61 <BROADCAST,MULTICAST,UP,LOWER_UP> 
+enp39s0          UP             172.31.12.156/20 metric 100 fe80::8ff:f4ff:fe5f:2b61/64 
+
+[tr2]$ ethtool -l enp39s0; ethtool -g enp39s0
+Channel parameters for enp39s0:
+Pre-set maximums:
+RX:		n/a
+TX:		n/a
+Other:		n/a
+Combined:	4
+Current hardware settings:
+RX:		n/a
+TX:		n/a
+Other:		n/a
+Combined:	4
+Ring parameters for enp39s0:
+Pre-set maximums:
+RX:		8192
+RX Mini:	n/a
+RX Jumbo:	n/a
+TX:		1024
+Current hardware settings:
+RX:		1024
+RX Mini:	n/a
+RX Jumbo:	n/a
+TX:		1024
+
+[tr2]$ ethtool -c enp39s0 | egrep -v ': n/a|^$'
+Coalesce parameters for enp39s0:
+rx-usecs: 0
+tx-usecs: 64
+
+[tr2]$ ethtool -k enp39s0 | egrep '^(rx-checksumming|tx-checksumming|scatter-gather|tcp-segmentation-offload|generic-segmentation-offload|generic-receive-offload|large-receive-offload|receive-hashing):'
+rx-checksumming: on
+tx-checksumming: on
+scatter-gather: on
+tcp-segmentation-offload: off
+generic-segmentation-offload: on
+generic-receive-offload: on
+large-receive-offload: off [fixed]
+receive-hashing: on
+
+[tr2]$ grep -E 'ena|enp39s0' /proc/interrupts | awk '{printf "%s ", $1; for(i=2;i<=5;i++) printf "%s ", $i; print $NF}'
+66: 880 76 0 1432 ena-mgmnt@pci:0000:27:00.0
+67: 0 0 1185 4698 enp39s0-Tx-Rx-0
+68: 558 0 0 365 enp39s0-Tx-Rx-1
+69: 153 167 10243 0 enp39s0-Tx-Rx-2
+70: 0 10056 0 0 enp39s0-Tx-Rx-3
+
+[tr2]$ for q in /sys/class/net/enp39s0/queues/rx-*; do echo $q rps_cpus=$(cat $q/rps_cpus); done
+/sys/class/net/enp39s0/queues/rx-0 rps_cpus=0
+/sys/class/net/enp39s0/queues/rx-1 rps_cpus=0
+/sys/class/net/enp39s0/queues/rx-2 rps_cpus=0
+/sys/class/net/enp39s0/queues/rx-3 rps_cpus=0
+
+[tr2]$ sysctl net.core.rmem_max net.core.wmem_max net.core.rmem_default net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.core.netdev_max_backlog net.core.somaxconn net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_congestion_control net.ipv4.tcp_available_congestion_control net.core.default_qdisc net.core.busy_read net.core.busy_poll
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.rmem_default = 212992
+net.ipv4.tcp_rmem = 4096	131072	6291456
+net.ipv4.tcp_wmem = 4096	16384	4194304
+net.core.netdev_max_backlog = 1000
+net.core.somaxconn = 4096
+net.ipv4.tcp_max_syn_backlog = 512
+net.ipv4.tcp_congestion_control = cubic
+net.ipv4.tcp_available_congestion_control = reno cubic
+net.core.default_qdisc = fq_codel
+net.core.busy_read = 0
+net.core.busy_poll = 0
+
+[tr2]$ tc qdisc show dev enp39s0
+qdisc mq 0: root 
+qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :3 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+
+### 2. 吞吐基线：单流 vs 多流
+
+[tr2]$ ping -c 5 -q 172.31.10.43 | tail -n 2
+5 packets transmitted, 5 received, 0% packet loss, time 4088ms
+rtt min/avg/max/mdev = 0.358/0.758/2.207/0.725 ms
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 10 | tail -n 4
+[  5]   0.00-10.00  sec  11.1 GBytes  9.53 Gbits/sec    0             sender
+[  5]   0.00-10.04  sec  11.1 GBytes  9.49 Gbits/sec                  receiver
+
+iperf Done.
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 10 -P 4 | tail -n 4
+[SUM]   0.00-10.00  sec  14.4 GBytes  12.4 Gbits/sec    0             sender
+[SUM]   0.00-10.04  sec  14.4 GBytes  12.3 Gbits/sec                  receiver
+
+iperf Done.
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 10 -P 8 | tail -n 4
+[SUM]   0.00-10.00  sec  14.5 GBytes  12.4 Gbits/sec    0             sender
+[SUM]   0.00-10.04  sec  14.4 GBytes  12.4 Gbits/sec                  receiver
+
+iperf Done.
+
+### 3. 延迟基线：sockperf ping-pong（结果是单程 = RTT/2，单位 usec）
+
+[tr2]$ sockperf ping-pong -i 172.31.10.43 -p 11111 -t 10 -m 64 2>&1 | egrep 'avg-latency|<MIN>|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+sockperf: [2;35m====> avg-latency=43.978 (std-dev=56.622)[0m
+sockperf: ---> <MAX> observation =  414.422
+sockperf: ---> percentile 99.900 =  327.410
+sockperf: ---> percentile 99.000 =  281.391
+sockperf: ---> percentile 50.000 =   27.567
+sockperf: ---> <MIN> observation =   20.900
+
+[tr2]$ sockperf ping-pong --tcp -i 172.31.10.43 -p 11112 -t 10 -m 64 2>&1 | egrep 'avg-latency|<MIN>|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+sockperf: [2;35m====> avg-latency=36.821 (std-dev=45.300)[0m
+sockperf: ---> <MAX> observation = 1798.026
+sockperf: ---> percentile 99.900 =  312.264
+sockperf: ---> percentile 99.000 =  255.949
+sockperf: ---> percentile 50.000 =   26.129
+sockperf: ---> <MIN> observation =   21.307
+
+### 3a. 客户端绑核（taskset -c 3）
+
+[tr2]$ taskset -c 3 sockperf ping-pong -i 172.31.10.43 -p 11111 -t 10 -m 64 2>&1 | egrep 'avg-latency|<MIN>|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+sockperf: [2;35m====> avg-latency=66.299 (std-dev=81.521)[0m
+sockperf: ---> <MAX> observation =  434.977
+sockperf: ---> percentile 99.900 =  347.563
+sockperf: ---> percentile 99.000 =  301.536
+sockperf: ---> percentile 50.000 =   28.054
+sockperf: ---> <MIN> observation =   21.145
+
+### 3b. 两端都禁止 CPU 深睡（持有 /dev/cpu_dma_latency=0）
+
+[tr2]$ taskset -c 3 sockperf ping-pong -i 172.31.10.43 -p 11111 -t 10 -m 64 2>&1 | egrep 'avg-latency|<MIN>|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+sockperf: [2;35m====> avg-latency=24.674 (std-dev=11.071)[0m
+sockperf: ---> <MAX> observation = 4832.941
+sockperf: ---> percentile 99.900 =   45.908
+sockperf: ---> percentile 99.000 =   28.425
+sockperf: ---> percentile 50.000 =   24.554
+sockperf: ---> <MIN> observation =   19.692
+
+### 3c. 再加上 busy poll（两端 net.core.busy_read/busy_poll=50）
+
+[tr2]$ sysctl net.core.busy_read net.core.busy_poll; taskset -c 3 sockperf ping-pong -i 172.31.10.43 -p 11111 -t 10 -m 64 2>&1 | egrep 'avg-latency|<MIN>|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+net.core.busy_read = 50
+net.core.busy_poll = 50
+sockperf: [2;35m====> avg-latency=18.521 (std-dev=1.268)[0m
+sockperf: ---> <MAX> observation =   77.613
+sockperf: ---> percentile 99.900 =   25.919
+sockperf: ---> percentile 99.000 =   22.656
+sockperf: ---> percentile 50.000 =   18.304
+sockperf: ---> <MIN> observation =   16.090
+
+[tr2]$ mpstat -P 3 1 3 | tail -n 1 & taskset -c 3 sockperf ping-pong -i 172.31.10.43 -p 11111 -t 4 -m 64 >/dev/null 2>&1; wait
+Average:       3    0.33    0.00   29.43    0.00    0.00    0.00    0.00    0.00    0.00   70.23
+
+### 3d. 中断合并：把 rx-usecs 调大到 100（看延迟变差）
+
+[ex1]$ ethtool -c enp39s0 | egrep 'Adaptive|rx-usecs:|tx-usecs:'
+Adaptive RX: on  TX: n/a
+rx-usecs: 0
+tx-usecs: 64
+
+[ex1]$ sudo ethtool -C enp39s0 adaptive-rx off rx-usecs 100; ethtool -c enp39s0 | egrep 'Adaptive|rx-usecs:'
+Adaptive RX: off  TX: n/a
+rx-usecs: 100
+
+[tr2]$ taskset -c 3 sockperf ping-pong -i 172.31.10.43 -p 11111 -t 10 -m 64 2>&1 | egrep 'avg-latency|<MIN>|percentile 50.000|percentile 99.000|percentile 99.900|<MAX>'
+sockperf: [2;35m====> avg-latency=37.133 (std-dev=44.112)[0m
+sockperf: ---> <MAX> observation =  429.544
+sockperf: ---> percentile 99.900 =  308.317
+sockperf: ---> percentile 99.000 =  251.581
+sockperf: ---> percentile 50.000 =   26.855
+sockperf: ---> <MIN> observation =   22.023
+
+[ex1]$ sudo ethtool -C enp39s0 rx-usecs 0; ethtool -c enp39s0 | egrep 'Adaptive|rx-usecs:'
+Adaptive RX: off  TX: n/a
+rx-usecs: 0
+
+### 4. 长肥管道：给 tr2 发往 ex1 的包加 25ms 延迟（只影响这一个目的地址）
+
+[tr2]$ sudo systemd-run --quiet --on-active=1200 /usr/sbin/tc qdisc del dev enp39s0 root; echo 'safety: qdisc auto-removed in 20 min'
+safety: qdisc auto-removed in 20 min
+
+[tr2]$ sudo tc qdisc add dev enp39s0 root handle 1: prio && sudo tc qdisc add dev enp39s0 parent 1:3 handle 30: netem delay 25ms && sudo tc filter add dev enp39s0 protocol ip parent 1:0 prio 1 u32 match ip dst 172.31.10.43/32 flowid 1:3 && tc qdisc show dev enp39s0
+qdisc prio 1: root refcnt 5 bands 3 priomap 1 2 2 2 1 2 0 0 1 1 1 1 1 1 1 1
+qdisc netem 30: parent 1:3 limit 1000 delay 25ms
+
+[tr2]$ ping -c 4 -q 172.31.10.43 | tail -n 1
+rtt min/avg/max/mdev = 25.466/25.516/25.601/0.050 ms
+
+### 4a. 默认缓冲（tcp_rmem/wmem 最大 6MB/4MB）
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 10 | tail -n 3
+[  5]   0.00-10.04  sec  1.39 GBytes  1.19 Gbits/sec                  receiver
+
+iperf Done.
+
+### 4b. 缓冲上限压到 256KB
+
+[tr2]$ sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem; iperf3 -c 172.31.10.43 -t 10 | tail -n 3
+net.ipv4.tcp_rmem = 4096	131072	262144
+net.ipv4.tcp_wmem = 4096	16384	262144
+[  5]   0.00-10.04  sec  69.2 MBytes  57.9 Mbits/sec                  receiver
+
+iperf Done.
+
+### 4c. 缓冲上限放到 64MB
+
+[tr2]$ sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem; iperf3 -c 172.31.10.43 -t 10 | tail -n 3
+net.ipv4.tcp_rmem = 4096	131072	67108864
+net.ipv4.tcp_wmem = 4096	16384	67108864
+[  5]   0.00-10.05  sec  10.7 GBytes  9.16 Gbits/sec                  receiver
+
+iperf Done.
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 6 >/dev/null & sleep 4; ss -tin dst 172.31.10.43 | grep -A1 ESTAB | tail -n 1 | tr ' ' '\n' | egrep '^(rtt|cwnd|rcv_space|send|delivery_rate|bytes_sent|retrans)' | tr '\n' ' '; echo; wait
+rtt:37.229/0.161 cwnd:5277 bytes_sent:4254308163 send delivery_rate rcv_space:56587 
+
+### 5. 丢包 + 延迟：CUBIC vs BBR
+
+[tr2]$ sudo tc qdisc change dev enp39s0 parent 1:3 handle 30: netem delay 25ms loss 1% && tc qdisc show dev enp39s0 | grep netem
+qdisc netem 30: parent 1:3 limit 1000 delay 25ms loss 1%
+
+[tr2]$ nstat -n; iperf3 -c 172.31.10.43 -t 15 -C cubic | tail -n 3; nstat TcpRetransSegs
+[  5]   0.00-15.05  sec   189 MBytes   105 Mbits/sec                  receiver
+
+iperf Done.
+#kernel
+TcpRetransSegs                  161                0.0
+
+[tr2]$ sudo modprobe tcp_bbr; sysctl net.ipv4.tcp_available_congestion_control
+net.ipv4.tcp_available_congestion_control = reno cubic bbr
+
+[tr2]$ nstat -n; iperf3 -c 172.31.10.43 -t 15 -C bbr | tail -n 3; nstat TcpRetransSegs
+[  5]   0.00-15.04  sec  10.7 GBytes  6.09 Gbits/sec                  receiver
+
+iperf Done.
+#kernel
+TcpRetransSegs                  13068              0.0
+
+[tr2]$ sudo tc qdisc del dev enp39s0 root; tc qdisc show dev enp39s0; ping -c 3 -q 172.31.10.43 | tail -n 1
+qdisc mq 0: root 
+qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :3 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+rtt min/avg/max/mdev = 0.284/0.391/0.566/0.124 ms
+
+### 6. MTU：9001（巨帧）vs 1500（只对 ex1 这条路由改）
+
+[tr2]$ ip route get 172.31.10.43; tracepath -n 172.31.10.43 | tail -n 2
+172.31.10.43 dev enp39s0 src 172.31.12.156 uid 1000 
+    cache 
+ 1:  172.31.10.43                                          0.117ms reached
+     Resume: pmtu 9001 hops 1 back 1 
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 8 | tail -n 3
+[  5]   0.00-8.04   sec  8.88 GBytes  9.48 Gbits/sec                  receiver
+
+iperf Done.
+
+[tr2]$ sudo ip route add 172.31.10.43/32 dev enp39s0 mtu 1500 && ip route get 172.31.10.43 && iperf3 -c 172.31.10.43 -t 8 | tail -n 3
+172.31.10.43 dev enp39s0 src 172.31.12.156 uid 1000 
+    cache mtu 1500 
+[  5]   0.00-8.04   sec  8.54 GBytes  9.12 Gbits/sec                  receiver
+
+iperf Done.
+
+[tr2]$ mpstat 1 3 | tail -n 1 & iperf3 -c 172.31.10.43 -t 4 >/dev/null; wait
+Average:     all    0.17    0.00    4.87    0.00    0.00   13.52    0.00    0.00    0.00   81.44
+
+[tr2]$ sudo ip route del 172.31.10.43/32; ip route get 172.31.10.43 | head -n 1
+172.31.10.43 dev enp39s0 src 172.31.12.156 uid 1000 
+
+### 7. 接收端 GRO 关掉会怎样（ex1 收）
+
+[ex1]$ ethtool -k enp39s0 | grep generic-receive
+generic-receive-offload: on
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 8 -P 2 | tail -n 3
+
+[ex1]$ mpstat 1 3 | tail -n 1
+Average:     all    1.38    0.00   18.59    0.00    0.00   19.79    0.00    0.00    0.00   60.24
+[SUM]   0.00-8.04   sec  11.6 GBytes  12.3 Gbits/sec                  receiver
+
+iperf Done.
+
+[ex1]$ sudo ethtool -K enp39s0 gro off; ethtool -k enp39s0 | grep generic-receive
+generic-receive-offload: off
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 8 -P 2 | tail -n 3
+
+[ex1]$ mpstat 1 3 | tail -n 1
+Average:     all    1.37    0.00   16.32    0.00    0.00   20.45    0.00    0.00    0.00   61.86
+[SUM]   0.00-8.04   sec  11.6 GBytes  12.3 Gbits/sec                  receiver
+
+iperf Done.
+
+[ex1]$ sudo ethtool -K enp39s0 gro on; ethtool -k enp39s0 | grep generic-receive
+generic-receive-offload: on
+
+### 8. UDP 接收缓冲：太小就丢包
+
+[ex1]$ sysctl net.core.rmem_default net.core.rmem_max; nstat -n
+net.core.rmem_default = 212992
+net.core.rmem_max = 16777216
+
+[tr2]$ iperf3 -c 172.31.10.43 -u -b 3G -l 8000 -t 8 -w 128K | tail -n 4
+[  5]   0.00-8.00   sec  2.79 GBytes  3.00 Gbits/sec  0.000 ms  0/374964 (0%)  sender
+[  5]   0.00-8.04   sec  2.56 GBytes  2.73 Gbits/sec  0.002 ms  31673/374964 (8.4%)  receiver
+
+iperf Done.
+
+[ex1]$ nstat UdpRcvbufErrors UdpInErrors
+#kernel
+UdpInErrors                     31662              0.0
+UdpRcvbufErrors                 31662              0.0
+
+[ex1]$ nstat -n
+
+[tr2]$ iperf3 -c 172.31.10.43 -u -b 3G -l 8000 -t 8 -w 8M | tail -n 4
+[  5]   0.00-8.00   sec  2.79 GBytes  3.00 Gbits/sec  0.000 ms  0/374962 (0%)  sender
+[  5]   0.00-8.04   sec  2.79 GBytes  2.98 Gbits/sec  0.004 ms  131/374962 (0.035%)  receiver
+
+iperf Done.
+
+[ex1]$ nstat UdpRcvbufErrors UdpInErrors
+#kernel
+
+### 9. 监听队列（accept backlog）溢出
+
+[ex1]$ nstat -n; ss -lnt sport = :9000
+State Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+
+[tr2]$ python3 -c "
+import socket
+ok=0; socks=[]
+for i in range(300):
+    c=socket.socket(); c.settimeout(1)
+    try: c.connect(('172.31.10.43',9000)); socks.append(c); ok+=1
+    except Exception: pass
+print('connect ok:',ok)"
+connect ok: 0
+
+[ex1]$ ss -lnt sport = :9000; nstat TcpExtListenOverflows TcpExtListenDrops
+State Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+#kernel
+
+[ex1]$ nstat -n; ss -lnt sport = :9000
+State Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+
+[tr2]$ python3 -c "
+import socket
+ok=0; socks=[]
+for i in range(300):
+    c=socket.socket(); c.settimeout(1)
+    try: c.connect(('172.31.10.43',9000)); socks.append(c); ok+=1
+    except Exception: pass
+print('connect ok:',ok)"
+connect ok: 0
+
+[ex1]$ ss -lnt sport = :9000; nstat TcpExtListenOverflows TcpExtListenDrops
+State Recv-Q Send-Q Local Address:Port Peer Address:PortProcess
+#kernel
+
+### 10. 中断亲和：网卡队列中断都压到 cpu0
+
+[ex1]$ grep -E 'ena-|enp39s0' /proc/interrupts | head; for i in $(grep -E 'Tx-Rx|ena-.*rx|enp39s0' /proc/interrupts | cut -d: -f1); do echo irq$i -> $(cat /proc/irq/$i/smp_affinity_list); done
+ 65:       1053       1720  PCI-MSIX-0000:27:00.0   0-edge      ena-mgmnt@pci:0000:27:00.0
+ 66:          0    6023858  PCI-MSIX-0000:27:00.0   1-edge      enp39s0-Tx-Rx-0
+ 67:    4559007          0  PCI-MSIX-0000:27:00.0   2-edge      enp39s0-Tx-Rx-1
+
+[ex1]$ grep -c . /proc/interrupts; awk '/PCI-MSIX-0000:27/ {print}' /proc/interrupts | cut -c1-60
+70
+ 65:       1054       1720  PCI-MSIX-0000:27:00.0   0-edge  
+ 66:          0    6023866  PCI-MSIX-0000:27:00.0   1-edge  
+ 67:    4559045          0  PCI-MSIX-0000:27:00.0   2-edge  
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 8 -P 4 | tail -n 3
+
+[ex1]$ mpstat -P ALL 1 3 | grep Average
+[SUM]   0.00-8.04   sec  11.5 GBytes  12.3 Gbits/sec                  receiver
+
+iperf Done.
+Average:     CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest  %gnice   %idle
+Average:     all    0.68    0.00   14.09    0.00    0.00   17.66    0.00    0.00    0.00   67.57
+Average:       0    1.01    0.00   21.81    0.00    0.00   25.84    0.00    0.00    0.00   51.34
+Average:       1    0.34    0.00    6.19    0.00    0.00    9.28    0.00    0.00    0.00   84.19
+
+[ex1]$ sudo systemctl stop irqbalance; for i in $(awk -F: '/PCI-MSIX-0000:27/ {print $1}' /proc/interrupts); do echo 0 | sudo tee /proc/irq/$i/smp_affinity_list >/dev/null; echo irq$i -> $(cat /proc/irq/$i/smp_affinity_list); done
+
+[tr2]$ iperf3 -c 172.31.10.43 -t 8 -P 4 | tail -n 3
+
+[ex1]$ mpstat -P ALL 1 3 | grep Average
+Average:     CPU    %usr   %nice    %sys %iowait    %irq   %soft  %steal  %guest  %gnice   %idle
+Average:     all    0.67    0.00   14.00    0.00    0.00   23.33    0.00    0.00    0.00   62.00
+Average:       0    0.32    0.00    1.62    0.00    0.00   45.31    0.00    0.00    0.00   52.75
+Average:       1    1.03    0.00   27.15    0.00    0.00    0.00    0.00    0.00    0.00   71.82
+[SUM]   0.00-8.04   sec  11.6 GBytes  12.3 Gbits/sec                  receiver
+
+iperf Done.
+
+[ex1]$ sudo systemctl start irqbalance; systemctl is-active irqbalance
+active
+
+### 11. 收尾
+
+[ex1]$ pkill iperf3; pkill sockperf; tc qdisc show dev enp39s0; ethtool -c enp39s0 | egrep 'rx-usecs:'
+qdisc mq 0: root 
+qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 1514 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+rx-usecs: 0
+
+[tr2]$ tc qdisc show dev enp39s0; sysctl net.ipv4.tcp_rmem net.ipv4.tcp_congestion_control
+qdisc mq 0: root 
+qdisc fq_codel 0: parent :4 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :3 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :2 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+qdisc fq_codel 0: parent :1 limit 10240p flows 1024 quantum 9015 target 5ms interval 100ms memory_limit 32Mb ecn drop_batch 64 
+net.ipv4.tcp_rmem = 4096	131072	6291456
+net.ipv4.tcp_congestion_control = cubic
