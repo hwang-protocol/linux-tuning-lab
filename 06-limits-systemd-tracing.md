@@ -71,6 +71,11 @@ $ grep -v '^#' /etc/security/limits.conf | grep . || echo '(limits.conf empty)'
 
 **为什么默认软限制还是 1024**：老程序用 `select()`，它只能处理编号小于 1024 的 fd（`FD_SETSIZE`），fd 编号超过 1024 会内存越界。所以 systemd 把软限制保持 1024、硬限制放高，让用 `epoll` 的新程序自己调高。
 
+> **放到广告系统里**
+> - **什么时候遇到**：竞价服务和几十个 ADX 都保持着长连接，再加上访问 Redis、特征服务的连接池，平时连接数一千出头。大促流量一涨，日志里开始刷 `Too many open files`，新请求全部失败。运维在 `/etc/security/limits.conf` 里把 nofile 调到了 100 万，重新登录 `ulimit -n` 也显示 100 万，服务重启后照样报错。
+> - **会看到什么**：`/proc/<pid>/limits` 里服务进程的 `Max open files` 还是 1024。服务是 systemd 启动的，不经过 PAM，`limits.conf` 对它无效。
+> - **怎么用这个结论**：服务的 fd 上限写在 unit 文件的 `LimitNOFILE=` 里。验证时看运行中进程的 `/proc/<pid>/limits`，不要看自己 shell 里的 `ulimit -n`。
+
 ---
 
 ## 6.2 其他内核表上限
@@ -98,6 +103,14 @@ $ ulimit -u; ulimit -l; ulimit -s
 | `fs.inotify.max_user_instances` | Kubernetes 节点上大量 Pod 时报错 | 8192 |
 | `ulimit -l`（memlock） | `mlock` 失败，DPDK/RDMA/低延迟程序启动失败 | `unlimited` |
 | `ulimit -s` | 深递归栈溢出 | 一般不改 |
+
+> **放到广告系统里**
+> - **什么时候遇到**：
+>   - 一个老的 Java 竞价服务，每个下游调用都新开线程。流量高峰时报 `unable to create native thread`。
+>   - 投放日志检索、报表用的 Elasticsearch，新机器上启动检查不通过。
+>   - 跑满 Pod 的 K8s 节点上，新的 Pod 报 inotify 相关的错误。
+> - **会看到什么**：错误信息看起来像是"内存不够"或"磁盘满了"，其实是撞到了表格里某一项内核表上限。
+> - **怎么用这个结论**：看到 `Resource temporarily unavailable`、`no space left on device` 但内存、磁盘都还有空间时，对照这张表查是哪个上限。新机器的初始化脚本里把业务需要的上限一次配好。
 
 ---
 
@@ -162,6 +175,11 @@ $ cat /sys/fs/cgroup/system.slice/lt-demo.service/memory.max
 | Cons | 只管这个服务的进程；内核全局参数（sysctl、启动参数）还要另外配 |
 | 修改方式 | 不要直接改发行版自带的 unit，用 `systemctl edit 服务名` 生成 drop-in 覆盖文件 |
 
+> **放到广告系统里**
+> - **什么时候遇到**：大促前紧急扩容一批竞价机器。新机器上线后，延迟总是比老机器差一截，偶尔还报 `Too many open files`。查下来发现，老机器上的 fd 上限、OOM 保护、CPU 绑定，都是几年前有人登录上去手工调的，没有写进任何配置。
+> - **会看到什么**：同样的代码，新老机器上 `/proc/<pid>/limits`、`oom_score_adj`、`taskset -cp` 的结果都不一样。
+> - **怎么用这个结论**：一个服务需要的进程级设置都写进它的 unit 文件，内核级的写进 sysctl 配置文件或 tuned 预设，一起放进版本管理和机器初始化流程。验证时像实验里这样，看运行中的进程。
+
 ---
 
 ## 6.4 strace 的代价
@@ -203,6 +221,11 @@ $ sudo perf stat -e 'syscalls:sys_enter_*' -- dd if=/dev/zero of=/dev/null bs=51
 | **strace -c** | **12.67 s** | **89×** | 每次系统调用两次上下文切换 |
 
 **不要在生产环境对高频系统调用的进程长时间 strace**——它能让服务慢近百倍。只想知道"调用了什么、各多少次"时，用 `perf stat -e 'syscalls:sys_enter_*'` 几乎没有开销。还要注意 perf trace 的计数（496948）比实际（500003）少，说明高频事件下缓冲区溢出丢了事件。
+
+> **放到广告系统里**
+> - **什么时候遇到**：线上竞价服务出现异常，值班同学登录一台机器，对服务进程执行 `strace -p` 看它在调什么。
+> - **会看到什么**：这台机器的处理速度立刻掉了几十倍，请求大面积超时，健康检查失败后被负载均衡摘掉，剩下的机器分到更多流量。原本的小问题变成了更大的事故。
+> - **怎么用这个结论**：在线服务上先用 `perf stat -e 'syscalls:sys_enter_*'` 计数，或者用 `perf record` 采样，开销都很小。确实要用 strace 时，先把这台机器从负载均衡里摘下来，只跟踪几秒，用 `-e` 只看关心的系统调用。
 
 ---
 
@@ -266,6 +289,11 @@ $ sudo trace-cmd report | grep sched_switch | head
 | strace | 快速看一个进程的系统调用参数 | 很高 |
 | bpftrace / bcc | 在内核里聚合（直方图），自定义逻辑 | 低（需要匹配的版本，见第 1 章） |
 
+> **放到广告系统里**
+> - **什么时候遇到**：竞价服务大部分请求很快，但有极少数请求在某个阶段卡了 3ms，而这段代码只是一次普通的计算。应用日志、perf 采样都看不出原因。
+> - **会看到什么**：用 `sched:sched_switch` 事件只记录竞价线程所在的 CPU，可以看到它在那 3ms 里被切走了，以及切换到了哪个进程。比如是一个 kworker，或是每分钟跑一次的监控采集脚本。
+> - **怎么用这个结论**：偶发的、毫秒级的卡顿，采样工具很难抓到，用调度事件追踪看"这段时间 CPU 上到底是谁"。找到干扰源以后，用第 2 章、第 7 章的办法把它挪走。
+
 ---
 
 ## 6.6 perf 进阶：缓存未命中的位置、off-CPU 的原因
@@ -305,6 +333,14 @@ $ sudo perf report -i /tmp/off.data --stdio --no-children --sort comm,symbol
 ```
 
 200 次写，就有约 200 次切出（201 个样本），99.5% 的切出都是 `ext4_dio_write_iter → blk_io_schedule`：**dd 在等 direct I/O 写盘完成**。如果看到的是 `futex_wait`，就是在等锁；`tcp_recvmsg` 是在等网络数据。
+
+> **放到广告系统里**
+> - **什么时候遇到**：竞价服务压测时 QPS 上到某个值就上不去了，CPU 只用了 30%，加线程也没用。`perf top` 里看不到任何明显的热点函数。
+> - **会看到什么**：off-CPU 分析告诉你线程不在 CPU 上的时候在等什么：
+>   - 大部分切出在 `futex_wait`：线程在抢锁，比如所有线程共用一个频控计数器或一个连接池。
+>   - 大部分在 `tcp_recvmsg` 或 `epoll_wait`：在等下游，比如 Redis 或特征服务慢了。
+>   - 大部分在磁盘写入相关的函数：在等同步写日志。
+> - **怎么用这个结论**："CPU 不高但就是快不起来"的问题，`perf top` 看不出原因，要做 off-CPU 分析。它能直接告诉你下一步该去看锁、看下游还是看磁盘。
 
 ---
 

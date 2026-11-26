@@ -1,6 +1,6 @@
 # Linux 调优总结
 
-本文是整个课程的浓缩版：调优的方法、每一个调优项的作用和代价、按场景的配置方案，以及实验中踩过的坑。每一条都可以点回对应章节，看完整的命令和实测输出。
+本文是整个课程的浓缩版：调优的方法、每一个调优项的作用和代价、按场景的配置方案（包括按广告系统组件反查，见场景 G），以及实验中踩过的坑。每一条都可以点回对应章节，看完整的命令和实测输出。
 
 ---
 
@@ -282,6 +282,22 @@ net.ipv4.ip_forward = 1
 net.netfilter.nf_conntrack_max = 1048576     # 大量 Service / 连接时
 # 关键：查容器的 cpu.stat nr_throttled；延迟敏感的 Pod 用 CPU Manager static 策略（独占核）、不设 CPU limit 或设得足够大
 ```
+
+### 场景 G：广告系统，按组件反查
+
+各章每个实验后面都有一段"放到广告系统里"。下面这张表反过来按组件整理：负责某个组件时，先看哪几节、最常见的问题是什么。组件的介绍见 [README](README.md)。
+
+| 组件 | 最常见的问题 | 先看这几节 |
+|---|---|---|
+| 竞价服务 | K8s CPU 限额造成 p99 毛刺；和离线任务混部被抢 CPU；线程太多导致上下文切换风暴；fd 上限 | [2.7](02-cpu.md)、[1.4](01-observability.md)、[1.3](01-observability.md)、[6.1](06-limits-systemd-tracing.md)、[6.6](06-limits-systemd-tracing.md) |
+| 特征 / 模型服务 | 扇出放大尾延迟；大页和 TLB；超线程兄弟拖慢；NUMA 远端访问；tuned 预设误关 THP | [5.3](05-network.md)、[3.1](03-memory.md)、[2.4](02-cpu.md)、[3.7](03-memory.md)、[8.6](08-tuned.md) |
+| 频控 / 画像缓存（Redis、RocksDB） | 云盘 IOPS 上限；和日志共用一块盘；THP 膨胀；fork 失败 | [1.6](01-observability.md)、[4.2](04-disk-io.md)、[4.3](04-disk-io.md)、[3.1](03-memory.md)、[3.5](03-memory.md) |
+| 曝光 / 点击监测 | accept 队列溢出（丢曝光就是丢钱）；PPS 限额；单核软中断打满 | [5.10](05-network.md)、[5.1](05-network.md)、[5.11](05-network.md)、[1.9](01-observability.md) |
+| 日志管道 / Kafka | 脏页积累造成刷盘风暴；单流和突发带宽限制；跨地域缓冲区；GRO 被关 | [3.3](03-memory.md)、[5.2](05-network.md)、[5.5](05-network.md)、[5.8](05-network.md)、[4.8](04-disk-io.md) |
+| 计费与预算 | 每条 fsync 限制吞吐；和日志抢盘；UDP 指标丢包导致对账不平 | [4.5](04-disk-io.md)、[3.3](03-memory.md)、[5.9](05-network.md) |
+| 离线训练与报表 | 抢占在线服务的 CPU、内存、磁盘；预读被误调小；OOM 被杀 | [2.5](02-cpu.md)、[3.4](03-memory.md)、[4.7](04-disk-io.md)、[4.4](04-disk-io.md)、[3.6](03-memory.md) |
+
+**广告系统一般不需要的**：时钟中断（[2.9](02-cpu.md)）、启动参数级的 CPU 隔离（[第 7 章](07-kernel-boot.md)）、新 CPU 上的 `mitigations=off`。这些是为以微秒计的系统准备的，竞价的预算以毫秒计，投入产出比太低。
 
 ---
 
