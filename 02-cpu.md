@@ -158,7 +158,7 @@ T: 0 ( 4280) P:90 I:200 C:  75000 Min:      3 Act:    4 Avg:    3 Max:       8
 
 > 小坑：cyclictest 写 `-p0` 并不会变成普通调度，它会打印 `defaulting realtime priority to 2` 然后用 FIFO 2。要测普通调度必须**不写 -p**，只写 `--policy=other`。第一次实验就踩了这个坑（见 raw/02b）。
 
-### 机器满载时（stress-ng --cpu 8，8 个计算进程抢 4 个核）
+### 机器满载时（stress-ng --cpu 8，8 个计算进程抢 4 个 vCPU）
 
 ```text
 ### 满载 + SCHED_OTHER

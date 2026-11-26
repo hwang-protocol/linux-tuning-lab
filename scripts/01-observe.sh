@@ -11,7 +11,7 @@ note "2. 空闲基线：vmstat / mpstat"
 run "vmstat 1 3"
 run "mpstat -P ALL 1 1 | tail -n 6"
 
-note "3. CPU 负载：6 个计算进程抢 4 个核"
+note "3. CPU 负载：6 个计算进程抢 4 个 vCPU"
 stress-ng --cpu 6 --timeout 25 -q & sleep 3
 run "uptime"
 run "vmstat 1 3"

@@ -58,8 +58,8 @@ Swap:             0B          0B          0B
 
 怎么读：
 
-- **load average** 三个数是 1/5/15 分钟平均的"正在运行 + 等待运行 + 不可中断睡眠（通常是等磁盘）"的任务数。要和核数（这里 4）比较：长期大于 4 说明在排队。注意 Linux 的 load 包含 D 状态（等 I/O）的任务，所以 load 高不一定是 CPU 不够。
-- **4 个 CPU 其实只有 2 个物理核**（`Thread(s) per core: 2`）。超线程的两个逻辑核共享执行单元，后面第 2 章会测出它们互相拖慢 58%。
+- **load average** 三个数是 1/5/15 分钟平均的"正在运行 + 等待运行 + 不可中断睡眠（通常是等磁盘）"的任务数。要和逻辑 CPU 数（这里 4 个 vCPU）比较：长期大于 4 说明在排队。注意 Linux 的 load 包含 D 状态（等 I/O）的任务，所以 load 高不一定是 CPU 不够。
+- **4 个 CPU 其实只有 2 个物理核**（`Thread(s) per core: 2`）。Linux 里说的"CPU"（`top`、`mpstat` 里的 CPU0、CPU1……）都是**逻辑 CPU**；AWS 的 1 vCPU = 1 个逻辑 CPU = 半个物理核（一个超线程）。本课程说"4 个 vCPU"就是这 4 个逻辑 CPU。超线程的两个逻辑核共享执行单元，后面第 2 章会测出它们互相拖慢 58%。
 - `free` 里真正要看的是 **available**，不是 free。`buff/cache` 是页缓存，内核在需要时会回收，所以 available ≈ free + 可回收缓存。
 - EC2 默认 **没有 swap**。
 
@@ -80,7 +80,7 @@ procs -----------memory---------- ---swap-- -----io---- -system-- ------cpu-----
 
 > **注意第一行**：它是"开机以来的平均值"，不是当前值。看 vmstat 永远从第二行开始看。
 
-### 6 个计算进程抢 4 个核（`stress-ng --cpu 6`）
+### 6 个计算进程抢 4 个 vCPU（`stress-ng --cpu 6`）
 
 ```text
 $ vmstat 1 3
@@ -90,9 +90,9 @@ $ vmstat 1 3
  6  0      0 6526120  35460 1179784    0    0     0     0 4060  822 100  0  0  0  0
 ```
 
-- `r=6`：6 个任务可运行，但只有 4 个核 → 2 个在排队。**这就是饱和**。
+- `r=6`：6 个任务可运行，但只有 4 个 vCPU → 2 个在排队。**这就是饱和**。
 - `us=100`：全在用户态计算。
-- `in≈4000`：每秒 4000 次中断，这是 4 个核 × 每秒 1000 次时钟中断（内核 `CONFIG_HZ=1000`）。空闲时时钟中断会停掉（tickless），所以空闲时只有几十次。
+- `in≈4000`：每秒 4000 次中断，这是 4 个 vCPU × 每秒 1000 次时钟中断（内核 `CONFIG_HZ=1000`）。空闲时时钟中断会停掉（tickless），所以空闲时只有几十次。
 
 ### 上下文切换风暴（`stress-ng --pipe 4`，进程间通过管道来回传消息）
 
@@ -148,7 +148,7 @@ $ pidstat -u 1 1 | head -n 12
 ...
 ```
 
-**`%wait` 是 pidstat 里最有用却最容易被忽略的一列**：进程"想运行但在排队"的时间比例。这里每个 stress-ng 有 30%+ 的时间在等 CPU——6 个进程分 4 个核，每个平均只能拿到 4/6 ≈ 67%。
+**`%wait` 是 pidstat 里最有用却最容易被忽略的一列**：进程"想运行但在排队"的时间比例。这里每个 stress-ng 有 30%+ 的时间在等 CPU——6 个进程分 4 个 vCPU，每个平均只能拿到 4/6 ≈ 67%。
 
 - `mpstat -P ALL`：看是不是某一个核特别忙（比如所有网卡中断都压在 CPU0 上，第 5 章会演示）。
 - `pidstat -u`：每个进程的 CPU，加 `-t` 看线程。
@@ -267,7 +267,7 @@ $ sudo perf report -i /tmp/perf.data --stdio --no-children --sort comm,dso,symbo
 - `-g`：记录调用栈，可以生成火焰图（`perf script | stackcollapse-perf.pl | flamegraph.pl`）。
 - 结论：FFT 一半时间在算 sin/cos。真实项目里这一步告诉你"该优化哪个函数"。
 
-`perf sched` 看调度延迟（谁在等 CPU、等了多久），6 个计算进程抢 4 个核时：
+`perf sched` 看调度延迟（谁在等 CPU、等了多久），6 个计算进程抢 4 个 vCPU 时：
 
 ```text
 $ sudo perf sched record -o /tmp/sched.data -- sleep 3
