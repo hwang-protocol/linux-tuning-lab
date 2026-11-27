@@ -1,0 +1,443 @@
+
+### 0. 环境
+
+[tr2]$ lscpu | grep -E '^Model name|^CPU\(s\)|^Thread'; free -g | head -n 2; uname -r; /usr/local/go/bin/go version
+CPU(s):                                  4
+Model name:                              Intel(R) Xeon(R) Platinum 8488C
+Thread(s) per core:                      2
+               total        used        free      shared  buff/cache   available
+Mem:               7           0           6           0           0           7
+6.8.0-1070-aws
+go version go1.27.4 linux/amd64
+
+[ex1]$ nproc; ping -c 3 -q 172.31.12.156 | tail -n 1; chronyc tracking | grep 'System time'
+4
+rtt min/avg/max/mdev = 0.261/0.300/0.369/0.048 ms
+System time     : 0.000000341 seconds fast of NTP time
+
+[tr2]$ chronyc tracking | grep 'System time'
+System time     : 0.000001649 seconds slow of NTP time
+
+[tr2]$ cat ~/startb.sh
+#!/bin/bash
+# 用法：startb.sh [bidder 参数...]  重启竞价服务
+pkill -x adsim; sleep 1
+nohup ~/adsim/adsim bidder -public http://172.31.12.156:8080 "$@" > /tmp/bidder.log 2>&1 < /dev/null &
+for i in $(seq 1 30); do curl -s localhost:8080/stats >/dev/null && break; sleep 0.5; done
+cat /tmp/bidder.log
+
+[tr2]$ ./startb.sh
+2026/11/27 12:01:20 bidder 启动：mode=optimized maxinflight=0 maxage=0s GOMAXPROCS=4；300 个广告计划、1770 个素材、1000000 个用户画像、倒排索引 120 个键 17823 条，加载用了 94ms
+
+### 1. 一个出价请求的完整流程（第一次请求是冷的，先发一次预热）
+
+[ex1]$ ~/adsim adx once -bidder http://172.31.12.156:8080 -want win -from 2
+（随机种子 9）
+
+== 1. ADX → 竞价服务：POST http://172.31.12.156:8080/openrtb2/bid（1111 字节）==
+
+{
+  "id": "c32ca7a3b31981aa",
+  "imp": [
+    {
+      "id": "1",
+      "tagid": "pub000-slot1",
+      "banner": {
+        "w": 320,
+        "h": 50,
+        "format": [
+          {
+            "w": 320,
+            "h": 50
+          }
+        ],
+        "pos": 1
+      },
+      "instl": 0,
+      "bidfloor": 0.6,
+      "bidfloorcur": "USD",
+      "secure": 1
+    }
+  ],
+  "app": {
+    "id": "app-pub000",
+    "name": "Example App 000",
+    "bundle": "com.example.app000",
+    "storeurl": "https://apps.example/com.example.app000",
+    "cat": [
+      "IAB17"
+    ],
+    "publisher": {
+      "id": "pub000",
+      "name": "Example App 000 Inc."
+    }
+  },
+  "device": {
+    "ua": "Mozilla/5.0 (Linux; Android 14; SM-S911B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36",
+    "ip": "203.0.113.98",
+    "geo": {
+      "country": "JPN",
+      "region": "13",
+      "city": "Tokyo",
+      "lat": 35.7159,
+      "lon": 139.666,
+      "type": 2
+    },
+    "devicetype": 4,
+    "make": "Samsung",
+    "model": "SM-S911B",
+    "os": "Android",
+    "osv": "14",
+    "ifa": "e6865de3-61d3-41d3-a28b-0000000161d3",
+    "lmt": 0,
+    "connectiontype": 7,
+    "language": "ja"
+  },
+  "user": {
+    "id": "x0000002ad894",
+    "buyeruid": "b0090579",
+    "yob": 1985,
+    "gender": "M",
+    "data": [
+      {
+        "id": "adx-dmp",
+        "name": "exchange audience",
+        "segment": [
+          {
+            "id": "x-19"
+          },
+          {
+            "id": "x-63"
+          }
+        ]
+      }
+    ]
+  },
+  "at": 2,
+  "tmax": 100,
+  "cur": [
+    "USD"
+  ],
+  "bcat": [
+    "IAB25",
+    "IAB26"
+  ],
+  "source": {
+    "tid": "b18a363c-8938-0004-abd9-aa70745f487e"
+  },
+  "regs": {
+    "coppa": 0,
+    "gdpr": 0
+  }
+}
+
+== 2. 竞价服务 → ADX：HTTP 200，耗时 0.53 ms（tmax=100 ms）==
+
+{
+  "id": "c32ca7a3b31981aa",
+  "bidid": "c32ca7a3b31981aa-a00086",
+  "seatbid": [
+    {
+      "seat": "dsp-lab",
+      "bid": [
+        {
+          "id": "c32ca7a3b31981aa-a00086",
+          "impid": "1",
+          "price": 1.9087,
+          "adid": "a00086",
+          "nurl": "http://172.31.12.156:8080/win?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579&price=${AUCTION_PRICE}",
+          "burl": "http://172.31.12.156:8080/imp?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579&billing=1",
+          "adm": "<a href=\"http://172.31.12.156:8080/click?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579&r=https%3A%2F%2Fbrand017.example%2Flanding%3Fcrid%3Da00086\"><img src=\"https://cdn.dsp-lab.example/cr/a00086_320x50.jpg\" width=\"320\" height=\"50\"></a><img src=\"http://172.31.12.156:8080/imp?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579\" width=\"1\" height=\"1\">",
+          "adomain": [
+            "brand017.example"
+          ],
+          "cid": "c0017",
+          "crid": "a00086",
+          "cat": [
+            "IAB13"
+          ],
+          "w": 320,
+          "h": 50
+        }
+      ]
+    }
+  ],
+  "cur": "USD"
+}
+
+== 3. 竞价服务内部的处理过程（ext.debug，mode=optimized）==
+
+  阶段             耗时(µs)  说明
+  parse            30.6  1111 字节 JSON → 结构体；媒体 pub000，广告位 320x50，底价 $0.60，地区 Tokyo，Android
+  req_filter        2.7  通过：不是 COPPA、媒体不在黑名单、尺寸有素材
+  profile           2.9  buyeruid=b0090579 → 兴趣标签 [22 5 52 54 43 44 18 39 68 28 76 19]
+  retrieve          1.9  索引键 (13, Android, 320x50) → 326 个候选素材
+  ad_filter        33.1  预算用完 0、频次已满 0、人群不符 170、类目或广告主被屏蔽 0，剩 156 个
+  coarse           24.0  点积粗排，取前 20 个进入精排
+  fine            137.3  精排模型（112→128→64→1 的 MLP）对 20 个候选打分
+  respond          18.8  出价 $1.9087，生成 2478 字节的 BidResponse
+  合计              251.2
+
+  出价最高的几个候选：
+  素材      计划          粗排分       点击率   CPC$    eCPM$      出价$
+  a00086  c0017     1.827    0.105%   2.59    2.727    1.909
+  a00526  c0089     1.965    0.089%   2.96    2.626    1.838
+  a00524  c0089     1.757    0.085%   2.96    2.498    1.748
+  a01637  c0279     1.644    0.087%   2.70    2.359    1.651
+  a01628  c0278     2.887    0.095%   2.33    2.225    1.558
+
+  结果：bid $1.9087 CPM，素材 a00086（计划 c0017）
+
+== 4. ADX 拍卖（at=2 第二价）==
+
+  底价                $0.60
+  dsp-lab（我们）     $1.9087
+  其他竞价方 1        $1.1448
+  其他竞价方 2        $0.7295
+  其他竞价方 3        $0.5478
+  结果：赢了。成交价 = max(第二高价 $1.1448, 底价 $0.60) + 0.01 = $1.1548 CPM，即这次展示花 $0.001155
+
+== 5. ADX → 竞价服务：赢标通知（nurl，宏 ${AUCTION_PRICE} 替换成成交价）==
+
+  GET http://172.31.12.156:8080/win?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579&price=1.1548
+  → HTTP 200
+
+== 6. ADX 把 adm 交给媒体，App 渲染素材 ==
+
+  adm = <a href="http://172.31.12.156:8080/click?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579&r=https%3A%2F%2Fbrand017.example%2Flanding%3Fcrid%3Da00086"><img src="https://cdn.dsp-lab.example/cr/a00086_320x50.jpg" width="320" height="50"></a><img src="http://172.31.12.156:8080/imp?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579" width="1" height="1">
+
+  曝光像素  GET http://172.31.12.156:8080/imp?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579
+  → HTTP 200（1x1 GIF）
+  计费回调  GET http://172.31.12.156:8080/imp?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579&billing=1
+  → HTTP 200
+
+== 7. 用户点击了广告 ==
+
+  GET http://172.31.12.156:8080/click?bid=c32ca7a3b31981aa-a00086&c=17&a=86&u=90579&r=https%3A%2F%2Fbrand017.example%2Flanding%3Fcrid%3Da00086
+  → HTTP 302，Location: https://brand017.example/landing?crid=a00086
+
+== 8. 竞价服务里的状态变化（GET /admin/state）==
+
+  之前：{"budget_usd":77.39,"campaign":"c0017","freq_cap":8,"spent_usd":0,"user":"b0090579","user_freq":0}
+  之后：{"budget_usd":77.39,"campaign":"c0017","freq_cap":8,"spent_usd":0.001154,"user":"b0090579","user_freq":1}
+
+[tr2]$ sleep 1.5; tail -n 3 /tmp/adsim-events.log
+{"ts":"12:01:24.404","type":"imp","bid":"c32ca7a3b31981aa-a00086","ad":"a00086","billing":false}
+{"ts":"12:01:24.404","type":"imp","bid":"c32ca7a3b31981aa-a00086","ad":"a00086","billing":true}
+{"ts":"12:01:24.405","type":"click","bid":"c32ca7a3b31981aa-a00086","ad":"a00086"}
+
+### 1b. 三个不出价的例子
+
+[ex1]$ ~/adsim adx once -bidder http://172.31.12.156:8080 -want blocked_publisher | sed -n '/^== 3/,$p'
+== 3. 竞价服务内部的处理过程（ext.debug，mode=optimized）==
+
+  阶段             耗时(µs)  说明
+  parse            19.0  1108 字节 JSON → 结构体；媒体 pub007，广告位 468x60，底价 $0.34，地区 Tokyo，Android
+  req_filter        1.8  媒体 pub007 在品牌安全黑名单里
+  合计               20.8
+
+  结果：no bid: blocked_publisher
+
+[ex1]$ ~/adsim adx once -bidder http://172.31.12.156:8080 -want unsupported_size | sed -n '/^== 3/,$p'
+== 3. 竞价服务内部的处理过程（ext.debug，mode=optimized）==
+
+  阶段             耗时(µs)  说明
+  parse            46.0  1105 字节 JSON → 结构体；媒体 pub205，广告位 468x60，底价 $0.32，地区 Tokyo，iOS
+  req_filter        4.2  没有 468x60 的素材
+  合计               50.2
+
+  结果：no bid: unsupported_size
+
+[ex1]$ ~/adsim adx once -bidder http://172.31.12.156:8080 -want below_floor | sed -n '/^== 3/,$p'
+== 3. 竞价服务内部的处理过程（ext.debug，mode=optimized）==
+
+  阶段             耗时(µs)  说明
+  parse           111.7  1109 字节 JSON → 结构体；媒体 pub182，广告位 300x250，底价 $1.56，地区 Sendai，Android
+  req_filter        8.1  通过：不是 COPPA、媒体不在黑名单、尺寸有素材
+  profile           4.6  buyeruid=b0047765 → 兴趣标签 [6 75 8 97 70 57 0 19]
+  retrieve          3.6  索引键 (04, Android, 300x250) → 226 个候选素材
+  ad_filter        39.2  预算用完 0、频次已满 0、人群不符 94、类目或广告主被屏蔽 0，剩 132 个
+  coarse           24.4  点积粗排，取前 20 个进入精排
+  fine            183.4  精排模型（112→128→64→1 的 MLP）对 20 个候选打分
+  respond           7.8  最高出价 $1.393 低于底价 $1.56
+  合计              382.9
+
+  出价最高的几个候选：
+  素材      计划          粗排分       点击率   CPC$    eCPM$      出价$
+  a00988  c0165     2.083    0.084%   2.37    1.991    1.393
+  a00849  c0145     2.281    0.071%   2.75    1.962    1.373
+  a00557  c0092     1.835    0.079%   2.46    1.942    1.360
+  a00272  c0048     3.148    0.072%   2.68    1.924    1.347
+  a00986  c0165     1.846    0.081%   2.37    1.912    1.338
+
+  结果：no bid: below_floor
+
+### 2. naive 模式：所有候选都过精排，过滤放在最后
+
+[tr2]$ ./startb.sh -mode naive
+2026/11/27 12:01:35 bidder 启动：mode=naive maxinflight=0 maxage=0s GOMAXPROCS=4；300 个广告计划、1770 个素材、1000000 个用户画像、倒排索引 120 个键 17823 条，加载用了 95ms
+
+[ex1]$ ~/adsim adx load -bidder http://172.31.12.156:8080 -dur 20 -warm 3 -qps 250,500,750,1000,1250,1500
+# 预生成 20000 个竞价请求，平均 1087 字节；超时 100 ms；每档预热 3s、统计 20s；赢标后回调=true
+
+| 目标 QPS | 实际 QPS | 出价率 | 竞得率 | p50 | p90 | p99 | p99.9 | 超时 | 过载丢弃 | 竞价机 CPU | 每请求 CPU | 每请求精排 | 压测机 CPU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 250 | 251 | 72.3% | 50.8% | 2.90 | 4.30 | 5.95 | 7.16 | 0.00% | 0.00% | 14% | 2.196 ms | 211.6 | 2% |
+| 500 | 502 | 73.0% | 51.2% | 3.02 | 5.06 | 6.64 | 9.67 | 0.00% | 0.00% | 30% | 2.405 ms | 212.7 | 3% |
+| 750 | 757 | 73.0% | 52.0% | 3.45 | 6.31 | 13.23 | 23.83 | 0.00% | 0.00% | 51% | 2.704 ms | 213.1 | 4% |
+| 1000 | 1002 | 72.8% | 51.7% | 5.24 | 15.24 | 35.09 | 53.59 | 0.00% | 0.00% | 79% | 3.159 ms | 212.7 | 5% |
+| 1250 | 1258 | 0.5% | 57.3% | **>100** | **>100** | **>100** | **>100** | 99.27% | 0.00% | 100% | 3.491 ms | 212.7 | 4% |
+| 1500 | 1515 | 0.0% | 28.6% | **>100** | **>100** | **>100** | **>100** | 99.97% | 0.00% | 100% | 3.484 ms | 211.5 | 4% |
+
+QPS 250：各阶段平均耗时（µs/请求） parse=35.7 req_filter=0.0 profile=1.8 retrieve=0.7 ad_filter=10.3 coarse=0.0 fine=1853.0 respond=20.4
+    不出价原因： blocked_publisher=1.9% coppa=0.5% no_candidates=6.9% below_floor=18.5%
+    经济指标：竞得 1844，曝光 1652，点击 7，花费 $1.94；回调失败 0；GC 2 次，暂停共 0.2 ms；goroutine 16，堆 61 MB；日志丢弃 0
+QPS 500：各阶段平均耗时（µs/请求） parse=32.4 req_filter=0.0 profile=1.8 retrieve=0.7 ad_filter=10.7 coarse=0.0 fine=2147.2 respond=20.1
+    不出价原因： blocked_publisher=2.1% coppa=0.5% no_candidates=7.4% below_floor=17.1%
+    经济指标：竞得 3753，曝光 3353，点击 16，花费 $3.95；回调失败 0；GC 5 次，暂停共 0.4 ms；goroutine 20，堆 64 MB；日志丢弃 0
+QPS 750：各阶段平均耗时（µs/请求） parse=29.7 req_filter=0.0 profile=1.7 retrieve=0.6 ad_filter=11.0 coarse=0.0 fine=2515.2 respond=19.9
+    不出价原因： blocked_publisher=2.1% coppa=0.5% no_candidates=7.8% below_floor=16.5%
+    经济指标：竞得 5747，曝光 5182，点击 17，花费 $6.02；回调失败 0；GC 8 次，暂停共 0.9 ms；goroutine 38，堆 69 MB；日志丢弃 0
+QPS 1000：各阶段平均耗时（µs/请求） parse=26.0 req_filter=0.0 profile=1.5 retrieve=0.5 ad_filter=11.9 coarse=0.0 fine=3051.9 respond=19.7
+    不出价原因： blocked_publisher=2.1% coppa=0.5% no_candidates=7.8% below_floor=16.9%
+    经济指标：竞得 7540，曝光 6766，点击 33，花费 $7.91；回调失败 0；GC 10 次，暂停共 0.9 ms；goroutine 69，堆 64 MB；日志丢弃 0
+QPS 1250：各阶段平均耗时（µs/请求） parse=132.0 req_filter=0.0 profile=8.0 retrieve=3.7 ad_filter=11.3 coarse=0.0 fine=6075.9 respond=32.5
+    不出价原因： blocked_publisher=2.2% coppa=0.5% no_candidates=7.9% below_floor=16.6%
+    经济指标：竞得 75，曝光 66，点击 0，花费 $0.08；回调失败 0；GC 11 次，暂停共 1.6 ms；goroutine 206，堆 72 MB；日志丢弃 0
+QPS 1500：各阶段平均耗时（µs/请求） parse=262.6 req_filter=0.0 profile=1.5 retrieve=0.5 ad_filter=8.9 coarse=0.0 fine=7211.5 respond=65.5
+    不出价原因： blocked_publisher=2.1% coppa=0.5% no_candidates=7.8% below_floor=17.2%
+    经济指标：竞得 2，曝光 0，点击 0，花费 $0.00；回调失败 1；GC 11 次，暂停共 1.5 ms；goroutine 1007，堆 73 MB；日志丢弃 0
+
+### 3. optimized 模式：先做便宜的过滤，粗排取前 20 再精排
+
+[tr2]$ ./startb.sh -mode optimized
+2026/11/27 12:04:18 bidder 启动：mode=optimized maxinflight=0 maxage=0s GOMAXPROCS=4；300 个广告计划、1770 个素材、1000000 个用户画像、倒排索引 120 个键 17823 条，加载用了 93ms
+
+[ex1]$ ~/adsim adx load -bidder http://172.31.12.156:8080 -dur 20 -warm 3 -qps 1000,2000,4000,6000,8000,10000,12000
+# 预生成 20000 个竞价请求，平均 1087 字节；超时 100 ms；每档预热 3s、统计 20s；赢标后回调=true
+
+| 目标 QPS | 实际 QPS | 出价率 | 竞得率 | p50 | p90 | p99 | p99.9 | 超时 | 过载丢弃 | 竞价机 CPU | 每请求 CPU | 每请求精排 | 压测机 CPU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1000 | 1002 | 70.8% | 49.8% | 0.88 | 1.48 | 1.79 | 1.97 | 0.00% | 0.00% | 11% | 0.442 ms | 17.8 | 5% |
+| 2000 | 2000 | 70.8% | 49.8% | 0.73 | 1.40 | 1.81 | 2.17 | 0.00% | 0.00% | 21% | 0.414 ms | 17.8 | 8% |
+| 4000 | 3993 | 70.8% | 49.8% | 0.61 | 1.35 | 1.99 | 3.40 | 0.00% | 0.00% | 39% | 0.388 ms | 17.8 | 13% |
+| 6000 | 6018 | 70.8% | 49.4% | 0.59 | 1.33 | 2.30 | 4.03 | 0.00% | 0.00% | 57% | 0.380 ms | 17.8 | 18% |
+| 8000 | 7984 | 70.7% | 49.1% | 0.66 | 1.85 | 6.93 | 14.62 | 0.00% | 0.00% | 75% | 0.375 ms | 17.8 | 23% |
+| 10000 | 10011 | 15.4% | 49.8% | **>100** | **>100** | **>100** | **>100** | 78.22% | 0.00% | 100% | 0.429 ms | 17.8 | 27% |
+| 12000 | 11991 | 1.3% | 51.3% | **>100** | **>100** | **>100** | **>100** | 98.00% | 0.00% | 100% | 0.430 ms | 17.9 | 33% |
+
+QPS 1000：各阶段平均耗时（µs/请求） parse=33.0 req_filter=0.7 profile=1.4 retrieve=0.6 ad_filter=19.8 coarse=13.9 fine=181.6 respond=11.3
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 7066，曝光 6337，点击 32，花费 $7.11；回调失败 0；GC 11 次，暂停共 1.2 ms；goroutine 13，堆 58 MB；日志丢弃 0
+QPS 2000：各阶段平均耗时（µs/请求） parse=29.7 req_filter=0.6 profile=1.3 retrieve=0.5 ad_filter=20.3 coarse=14.4 fine=199.4 respond=10.6
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 14091，曝光 12675，点击 46，花费 $14.17；回调失败 0；GC 23 次，暂停共 2.3 ms；goroutine 21，堆 45 MB；日志丢弃 0
+QPS 4000：各阶段平均耗时（µs/请求） parse=24.9 req_filter=0.4 profile=1.2 retrieve=0.4 ad_filter=19.2 coarse=15.5 fine=222.5 respond=9.2
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 28120，曝光 25252，点击 128，花费 $28.27；回调失败 0；GC 44 次，暂停共 3.7 ms；goroutine 35，堆 54 MB；日志丢弃 0
+QPS 6000：各阶段平均耗时（µs/请求） parse=22.3 req_filter=0.3 profile=1.1 retrieve=0.4 ad_filter=17.2 coarse=16.7 fine=240.0 respond=9.0
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 42056，曝光 37882，点击 158，花费 $42.06；回调失败 0；GC 65 次，暂停共 5.5 ms；goroutine 46，堆 39 MB；日志丢弃 0
+QPS 8000：各阶段平均耗时（µs/请求） parse=22.3 req_filter=0.3 profile=1.1 retrieve=0.4 ad_filter=16.5 coarse=18.0 fine=260.5 respond=8.8
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=19.0%
+    经济指标：竞得 55412，曝光 49893，点击 201，花费 $55.23；回调失败 0；GC 80 次，暂停共 7.3 ms；goroutine 123，堆 52 MB；日志丢弃 0
+QPS 10000：各阶段平均耗时（µs/请求） parse=102.2 req_filter=1.4 profile=4.8 retrieve=1.4 ad_filter=90089.5 coarse=234.6 fine=2444.2 respond=43.3
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 15301，曝光 13707，点击 47，花费 $15.44；回调失败 0；GC 63 次，暂停共 11.2 ms；goroutine 415，堆 89 MB；日志丢弃 0
+QPS 12000：各阶段平均耗时（µs/请求） parse=138.3 req_filter=4.0 profile=4.1 retrieve=0.5 ad_filter=123966.0 coarse=544.8 fine=2560.0 respond=59.0
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 1656，曝光 1501，点击 4，花费 $1.66；回调失败 0；GC 57 次，暂停共 11.1 ms；goroutine 2166，堆 96 MB；日志丢弃 0
+
+### 4a. 过载保护（一）：同时处理的请求超过 CPU 数就立刻不出价
+
+[tr2]$ ./startb.sh -mode naive -maxinflight 4
+2026/11/27 12:07:25 bidder 启动：mode=naive maxinflight=4 maxage=0s GOMAXPROCS=4；300 个广告计划、1770 个素材、1000000 个用户画像、倒排索引 120 个键 17823 条，加载用了 93ms
+
+[ex1]$ ~/adsim adx load -bidder http://172.31.12.156:8080 -dur 20 -warm 3 -qps 1500
+# 预生成 20000 个竞价请求，平均 1087 字节；超时 100 ms；每档预热 3s、统计 20s；赢标后回调=true
+
+| 目标 QPS | 实际 QPS | 出价率 | 竞得率 | p50 | p90 | p99 | p99.9 | 超时 | 过载丢弃 | 竞价机 CPU | 每请求 CPU | 每请求精排 | 压测机 CPU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1500 | 1515 | 13.4% | 52.5% | **>100** | **>100** | **>100** | **>100** | 76.76% | 4.70% | 100% | 2.633 ms | 159.4 | 5% |
+
+QPS 1500：各阶段平均耗时（µs/请求） parse=24.0 req_filter=0.0 profile=1.8 retrieve=0.4 ad_filter=8.8 coarse=0.0 fine=2541.2 respond=15.8
+    不出价原因： blocked_publisher=1.5% coppa=0.3% no_candidates=5.8% below_floor=12.9% shed=25.0%
+    经济指标：竞得 2130，曝光 1933，点击 6，花费 $2.22；回调失败 0；GC 11 次，暂停共 1.2 ms；goroutine 276，堆 53 MB；日志丢弃 0
+
+### 4b. 过载保护（二）：请求从 ADX 发出到开始处理超过 20ms 就不出价，ADX 断开后放弃计算
+
+[tr2]$ ./startb.sh -mode naive -maxage 20ms
+2026/11/27 12:07:56 bidder 启动：mode=naive maxinflight=0 maxage=20ms GOMAXPROCS=4；300 个广告计划、1770 个素材、1000000 个用户画像、倒排索引 120 个键 17823 条，加载用了 95ms
+
+[ex1]$ ~/adsim adx load -bidder http://172.31.12.156:8080 -dur 20 -warm 3 -qps 1000,1500,2000,3000
+# 预生成 20000 个竞价请求，平均 1087 字节；超时 100 ms；每档预热 3s、统计 20s；赢标后回调=true
+
+| 目标 QPS | 实际 QPS | 出价率 | 竞得率 | p50 | p90 | p99 | p99.9 | 超时 | 过载丢弃 | 竞价机 CPU | 每请求 CPU | 每请求精排 | 压测机 CPU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1000 | 1002 | 72.2% | 51.7% | 4.75 | 11.24 | 21.92 | 25.57 | 0.00% | 0.81% | 76% | 3.039 ms | 211.0 | 5% |
+| 1500 | 1515 | 55.0% | 51.4% | 16.44 | 24.27 | 28.69 | 36.08 | 0.00% | 24.34% | 100% | 2.639 ms | 160.7 | 5% |
+| 2000 | 2000 | 41.7% | 51.4% | 20.79 | 25.45 | 29.90 | 40.40 | 0.00% | 42.77% | 100% | 2.000 ms | 121.4 | 6% |
+| 3000 | 3008 | 27.6% | 51.7% | 22.54 | 26.88 | 32.06 | 43.88 | 0.00% | 62.03% | 100% | 1.329 ms | 80.7 | 7% |
+
+QPS 1000：各阶段平均耗时（µs/请求） parse=27.9 req_filter=0.0 profile=1.6 retrieve=0.6 ad_filter=11.4 coarse=0.0 fine=2918.9 respond=19.5
+    不出价原因： blocked_publisher=2.1% coppa=0.5% no_candidates=7.7% below_floor=16.8% late=0.8%
+    经济指标：竞得 7476，曝光 6709，点击 33，花费 $7.84；回调失败 0；GC 11 次，暂停共 1.1 ms；goroutine 43，堆 56 MB；日志丢弃 0
+QPS 1500：各阶段平均耗时（µs/请求） parse=21.5 req_filter=0.0 profile=1.1 retrieve=1.4 ad_filter=9.0 coarse=0.0 fine=2597.2 respond=15.3
+    不出价原因： blocked_publisher=1.6% coppa=0.3% no_candidates=5.9% below_floor=12.9% late=24.4%
+    经济指标：竞得 8560，曝光 7707，点击 35，花费 $8.99；回调失败 0；GC 12 次，暂停共 1.2 ms；goroutine 88，堆 56 MB；日志丢弃 0
+QPS 2000：各阶段平均耗时（µs/请求） parse=21.4 req_filter=0.0 profile=0.8 retrieve=0.3 ad_filter=6.7 coarse=0.0 fine=1972.7 respond=11.7
+    不出价原因： blocked_publisher=1.2% coppa=0.3% no_candidates=4.4% below_floor=9.6% late=42.8%
+    经济指标：竞得 8562，曝光 7700，点击 30，花费 $8.97；回调失败 0；GC 13 次，暂停共 1.4 ms；goroutine 104，堆 70 MB；日志丢弃 0
+QPS 3000：各阶段平均耗时（µs/请求） parse=12.3 req_filter=0.0 profile=1.0 retrieve=0.2 ad_filter=4.4 coarse=0.0 fine=1310.2 respond=7.9
+    不出价原因： blocked_publisher=0.8% coppa=0.2% no_candidates=3.0% below_floor=6.4% late=62.0%
+    经济指标：竞得 8580，曝光 7715，点击 30，花费 $9.01；回调失败 0；GC 14 次，暂停共 1.5 ms；goroutine 146，堆 70 MB；日志丢弃 0
+
+[tr2]$ ./startb.sh -mode optimized -maxage 20ms
+2026/11/27 12:09:44 bidder 启动：mode=optimized maxinflight=0 maxage=20ms GOMAXPROCS=4；300 个广告计划、1770 个素材、1000000 个用户画像、倒排索引 120 个键 17823 条，加载用了 94ms
+
+[ex1]$ ~/adsim adx load -bidder http://172.31.12.156:8080 -dur 20 -warm 3 -qps 10000,12000,14000,16000
+# 预生成 20000 个竞价请求，平均 1087 字节；超时 100 ms；每档预热 3s、统计 20s；赢标后回调=true
+
+| 目标 QPS | 实际 QPS | 出价率 | 竞得率 | p50 | p90 | p99 | p99.9 | 超时 | 过载丢弃 | 竞价机 CPU | 每请求 CPU | 每请求精排 | 压测机 CPU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10000 | 10011 | 69.4% | 48.7% | 2.56 | 11.13 | 21.67 | 25.87 | 0.00% | 1.86% | 98% | 0.391 ms | 17.5 | 27% |
+| 12000 | 11991 | 57.9% | 48.7% | 11.16 | 22.09 | 28.36 | 44.47 | 0.00% | 18.12% | 100% | 0.333 ms | 14.6 | 29% |
+| 14000 | 14028 | 48.8% | 48.8% | 15.31 | 24.23 | 30.47 | 45.54 | 0.00% | 31.02% | 100% | 0.285 ms | 12.3 | 31% |
+| 16000 | 16001 | 42.3% | 48.7% | 17.96 | 25.18 | 31.02 | 44.60 | 0.00% | 40.16% | 100% | 0.250 ms | 10.6 | 32% |
+
+QPS 10000：各阶段平均耗时（µs/请求） parse=24.4 req_filter=0.3 profile=1.1 retrieve=0.4 ad_filter=19.2 coarse=19.8 fine=297.4 respond=9.5
+    不出价原因： blocked_publisher=2.2% coppa=0.5% unsupported_size=7.4% below_floor=18.6% late=1.9%
+    经济指标：竞得 67654，曝光 60795，点击 253，花费 $67.12；回调失败 0；GC 95 次，暂停共 10.2 ms；goroutine 250，堆 57 MB；日志丢弃 0
+QPS 12000：各阶段平均耗时（µs/请求） parse=23.8 req_filter=0.3 profile=0.9 retrieve=0.4 ad_filter=47.6 coarse=19.5 fine=264.4 respond=8.7
+    不出价原因： blocked_publisher=1.9% coppa=0.4% unsupported_size=6.2% below_floor=15.5% late=18.1%
+    经济指标：竞得 67615，曝光 60848，点击 213，花费 $66.97；回调失败 0；GC 94 次，暂停共 11.6 ms；goroutine 401，堆 63 MB；日志丢弃 0
+QPS 14000：各阶段平均耗时（µs/请求） parse=22.9 req_filter=0.3 profile=1.0 retrieve=0.3 ad_filter=70.6 coarse=17.1 fine=226.4 respond=8.3
+    不出价原因： blocked_publisher=1.6% coppa=0.3% unsupported_size=5.2% below_floor=13.0% late=31.0%
+    经济指标：竞得 66875，曝光 60146，点击 246，花费 $66.33；回调失败 0；GC 94 次，暂停共 12.0 ms；goroutine 532，堆 57 MB；日志丢弃 0
+QPS 16000：各阶段平均耗时（µs/请求） parse=18.5 req_filter=0.2 profile=0.8 retrieve=0.2 ad_filter=21.7 coarse=14.8 fine=198.4 respond=6.8
+    不出价原因： blocked_publisher=1.4% coppa=0.3% unsupported_size=4.5% below_floor=11.3% late=40.2%
+    经济指标：竞得 65945，曝光 59169，点击 265，花费 $65.36；回调失败 0；GC 93 次，暂停共 12.3 ms；goroutine 680，堆 87 MB；日志丢弃 0
+
+### 5. 把赢标通知、曝光、点击从竞价服务里拆出去（压测程序不再回调）
+
+[tr2]$ ./startb.sh -mode optimized
+2026/11/27 12:11:33 bidder 启动：mode=optimized maxinflight=0 maxage=0s GOMAXPROCS=4；300 个广告计划、1770 个素材、1000000 个用户画像、倒排索引 120 个键 17823 条，加载用了 93ms
+
+[ex1]$ ~/adsim adx load -bidder http://172.31.12.156:8080 -dur 20 -warm 3 -follow=false -qps 8000,10000,12000
+# 预生成 20000 个竞价请求，平均 1087 字节；超时 100 ms；每档预热 3s、统计 20s；赢标后回调=false
+
+| 目标 QPS | 实际 QPS | 出价率 | 竞得率 | p50 | p90 | p99 | p99.9 | 超时 | 过载丢弃 | 竞价机 CPU | 每请求 CPU | 每请求精排 | 压测机 CPU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8000 | 7984 | 70.8% | 0.0% | 0.71 | 1.68 | 4.63 | 12.29 | 0.00% | 0.00% | 71% | 0.354 ms | 17.8 | 14% |
+| 10000 | 10011 | 70.8% | 0.0% | 1.25 | 6.26 | 17.19 | 27.98 | 0.00% | 0.00% | 91% | 0.364 ms | 17.8 | 16% |
+| 12000 | 11991 | 0.7% | 0.0% | **>100** | **>100** | **>100** | **>100** | 99.05% | 0.00% | 100% | 0.422 ms | 17.8 | 27% |
+
+QPS 8000：各阶段平均耗时（µs/请求） parse=21.1 req_filter=0.3 profile=1.0 retrieve=0.3 ad_filter=11.4 coarse=17.5 fine=259.4 respond=8.3
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 0，曝光 0，点击 0，花费 $0.00；回调失败 0；GC 70 次，暂停共 6.0 ms；goroutine 68，堆 48 MB；日志丢弃 0
+QPS 10000：各阶段平均耗时（µs/请求） parse=20.5 req_filter=0.3 profile=1.1 retrieve=0.4 ad_filter=11.8 coarse=18.9 fine=289.0 respond=8.4
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.6% below_floor=18.9%
+    经济指标：竞得 0，曝光 0，点击 0，花费 $0.00；回调失败 0；GC 85 次，暂停共 7.4 ms；goroutine 191，堆 63 MB；日志丢弃 0
+QPS 12000：各阶段平均耗时（µs/请求） parse=152.3 req_filter=2.0 profile=6.1 retrieve=3.0 ad_filter=8249.5 coarse=106.3 fine=1278.5 respond=47.3
+    不出价原因： blocked_publisher=2.3% coppa=0.5% unsupported_size=7.5% below_floor=18.8%
+    经济指标：竞得 0，曝光 0，点击 0，花费 $0.00；回调失败 0；GC 76 次，暂停共 14.2 ms；goroutine 553，堆 87 MB；日志丢弃 0

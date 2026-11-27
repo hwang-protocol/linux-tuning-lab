@@ -77,6 +77,9 @@ dmesg | grep -i -E 'oom|error|drop'                     # 内核日志
 | Pod 默认 `ndots:5` → 结尾加点 | 一次外部域名解析 5 次查询 | 1 次 | [9.10](09-kubernetes.md) |
 | conntrack 上限 131072 → 2000（3200 个短连接） | 1.9 s，全部成功 | 209 s，79 个失败（多数是 DNS 解析失败） | [9.11](09-kubernetes.md) |
 | kube-proxy iptables → nftables（1000 个 Service） | 每次同步 59 ms，全量 289 ms | 18 ms，全量 100 ms | [9.12](09-kubernetes.md) |
+| 竞价服务先过滤、粗排取前 20 再精排 | 每请求 CPU 3.16 ms，p99<10ms 时约 500 QPS | 0.375 ms，约 8000 QPS（4 vCPU） | [10.4](10-ad-bidding.md) |
+| 超过容量、没有过载保护 | — | 98%~100% 请求超时 | [10.3](10-ad-bidding.md) |
+| 过载时按等待时间丢弃（-maxage 20ms） | naive 1500 QPS：有效出价 0 次/秒 | 833 次/秒，超时 0 | [10.5](10-ad-bidding.md) |
 
 ---
 
@@ -319,7 +322,7 @@ kubelet 和 Pod 这一层的配置见 [第 9 章](09-kubernetes.md) 末尾的“
 
 | 组件 | 最常见的问题 | 先看这几节 |
 |---|---|---|
-| 竞价服务 | K8s CPU 限额造成 p99 毛刺；和离线任务混部被抢 CPU；线程太多导致上下文切换风暴；fd 上限；Pod 里 somaxconn 没生效；DNS 查询放大 | [9.3](09-kubernetes.md)、[9.8](09-kubernetes.md)、[2.7](02-cpu.md)、[1.4](01-observability.md)、[1.3](01-observability.md)、[6.1](06-limits-systemd-tracing.md)、[9.9](09-kubernetes.md)、[9.10](09-kubernetes.md) |
+| 竞价服务 | 单机容量和 10k QPS 规划；过载时全部超时；K8s CPU 限额造成 p99 毛刺；和离线任务混部被抢 CPU；线程太多导致上下文切换风暴；fd 上限；Pod 里 somaxconn 没生效；DNS 查询放大 | [第 10 章](10-ad-bidding.md)、[9.3](09-kubernetes.md)、[9.8](09-kubernetes.md)、[2.7](02-cpu.md)、[1.4](01-observability.md)、[1.3](01-observability.md)、[6.1](06-limits-systemd-tracing.md)、[9.9](09-kubernetes.md)、[9.10](09-kubernetes.md) |
 | 特征 / 模型服务 | 扇出放大尾延迟；大页和 TLB；超线程兄弟拖慢；NUMA 远端访问；tuned 预设误关 THP | [5.3](05-network.md)、[3.1](03-memory.md)、[2.4](02-cpu.md)、[3.7](03-memory.md)、[8.6](08-tuned.md) |
 | 频控 / 画像缓存（Redis、RocksDB） | 云盘 IOPS 上限；和日志共用一块盘；THP 膨胀；fork 失败 | [1.6](01-observability.md)、[4.2](04-disk-io.md)、[4.3](04-disk-io.md)、[3.1](03-memory.md)、[3.5](03-memory.md) |
 | 曝光 / 点击监测 | accept 队列溢出（丢曝光就是丢钱）；PPS 限额；单核软中断打满；K8s 节点 conntrack 表被短连接占满 | [5.10](05-network.md)、[5.1](05-network.md)、[5.11](05-network.md)、[1.9](01-observability.md)、[9.11](09-kubernetes.md) |
@@ -379,3 +382,6 @@ kubelet 和 Pod 这一层的配置见 [第 9 章](09-kubernetes.md) 末尾的“
 | 宿主机上调 somaxconn | Pod 里还是 4096 | 在 Pod 的 `securityContext.sysctls` 里设，kubelet 放行 `allowedUnsafeSysctls` |
 | 手动调小 `nf_conntrack_max` | kube-proxy 重启后被改回 | kube-proxy 用 `conntrack.maxPerCore` / `min` 控制 |
 | busybox 里 `time ( … )` | 没有输出 | 在宿主机上计时 |
+| 按并发数做过载保护 | 拒绝的请求本身也超时，效果很差 | 按请求的等待时间丢弃（X-Request-Start），客户端断开就停止计算 |
+| 低负载时测每请求 CPU | 满载时成本高 44%（超线程互相抢） | 在接近目标利用率的负载下测 |
+| 远程 `pkill -f "adsim bidder"` | 把 ssh 自己的 shell 也杀了 | `pkill -x 进程名` |
